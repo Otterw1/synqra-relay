@@ -1,7 +1,7 @@
 {
   "name": "synqra-relay",
-  "version": "0.1.1",
-  "description": "Excalidraw-only fork of Synqra that carries Yjs updates over Relay's public text-view API.",
+  "version": "0.2.0",
+  "description": "Live Excalidraw element sync for Obsidian over Relay's public text-view API, with a self-healing Yjs log.",
   "private": true,
   "type": "module",
   "license": "MIT",

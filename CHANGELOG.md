@@ -1,8 +1,9 @@
 # Changelog
 
-Notable changes to Synqra Relay. The plugin has no tagged release yet.
+Notable changes to Synqra Relay. Releases follow semantic versioning; see
+[GitHub Releases](https://github.com/Otterw1/synqra-relay/releases).
 
-## [0.1.1] - Unreleased
+## [0.2.0] - 2026-12-15
 
 ### Added
 
@@ -35,6 +36,9 @@ Notable changes to Synqra Relay. The plugin has no tagged release yet.
 - **Clear transport log** command and settings button. Compaction replaces the
   append-only history with one full-state Yjs line per drawing, so the file
   stays small without dropping the current scene or touching drawing files.
+- **Repair smoke tests.** [docs/smoke-test.md](docs/smoke-test.md) now has
+  two-device steps for a dropped log line, a lost tombstone and an unresolved
+  pending struct, with the diagnostics values to expect.
 - **Unsent-history repair.** Every loaded drawing is summarised with its Yjs
   delete set and struct ranges rather than only a state vector. A line that a
   resync removes is republished from the drawing instead of being lost: a
@@ -70,3 +74,5 @@ Notable changes to Synqra Relay. The plugin has no tagged release yet.
   chooser and in diagnostics instead of disappearing.
 - The repository's main branch now carries Synqra Relay. The earlier
   non-Synqra `excalidraw-relay-sync` plugin lives on the `relay-sync` branch.
+- The repository moved to `Otterw1/synqra-relay`; old links redirect. The
+  README was rewritten around installation, features and the live test gate.

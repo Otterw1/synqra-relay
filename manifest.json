@@ -1,9 +1,9 @@
 {
   "id": "synqra-relay",
   "name": "Synqra Relay",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "minAppVersion": "1.8.7",
-  "description": "Excalidraw-only fork of Synqra: Yjs drawing updates travel through Relay's public text-view API. Verify with the README two-client checklist.",
+  "description": "Sync Excalidraw elements live through Relay shared folders. No extra server. Verified log backups, merge restore and unsent-history repair.",
   "author": "Synqra Relay contributors",
   "isDesktopOnly": false
 }
