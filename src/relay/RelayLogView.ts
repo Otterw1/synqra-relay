@@ -173,6 +173,10 @@ export class RelayLogView extends TextFileView implements TransportSink {
         `Repaired lines: ${stats.repaired}`,
         `Stuck repairs: ${stats.stuckRepairs}`,
         `Pending: ${stats.pending}`,
+        ...((stats.locked ?? 0) > 0
+          ? [`Locked lines: ${stats.locked} (set the same passphrase)`]
+          : []),
+        ...(stats.frozen ? ["Frozen for a pending clear"] : []),
       ].join("\n"),
     );
   }

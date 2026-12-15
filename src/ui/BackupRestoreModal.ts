@@ -72,7 +72,7 @@ export class BackupRestoreModal extends Modal {
 
     this.contentEl.createEl("p", {
       cls: "setting-item-description",
-      text: "Backups are plain text in this plugin's configuration folder, which normally sits outside the folders Relay shares; the plugin cannot verify which folders those are, so keep it unshared. Relay carries only files in the folders it shares.",
+      text: "Backups live in this plugin's configuration folder, which normally sits outside the folders Relay shares; the plugin cannot verify which folders those are, so keep it unshared. They use the log's format: plaintext unless encryption was on, and an encrypted backup needs the same passphrase. Relay carries only files in the folders it shares.",
     });
   }
 

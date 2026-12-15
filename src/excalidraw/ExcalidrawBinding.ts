@@ -3,11 +3,12 @@ import * as Y from "yjs";
 import type { Logger } from "../utils/Logger";
 import type { RelayTransport } from "../relay/RelayTransport";
 import {
-  findExcalidrawView,
+  findExcalidrawViews,
   isExcalidrawPath,
   sceneElements,
   type ExcalidrawApi,
   type ExcalidrawViewLike,
+  type FoundExcalidrawView,
 } from "./ExcalidrawApi";
 import {
   isElementStub,
@@ -51,18 +52,24 @@ function wait(ms: number): Promise<void> {
 }
 
 /**
- * Binds the active Excalidraw view to its Yjs element map. The transport
- * carries those updates through Relay; this class only translates between the
- * Y.Map and Excalidraw's public scene API.
+ * Binds the open Excalidraw panes of one drawing to its Yjs element map. The
+ * transport carries those updates through Relay; this class only translates
+ * between the Y.Map and Excalidraw's public scene API.
+ *
+ * One primary pane (the active one) is the source of local changes, so the
+ * element writer stays single. Every open pane of the drawing receives remote
+ * scenes, and pointer input in any pane protects the element being drawn.
  *
  * It never writes the drawing file on a remote update. Excalidraw owns that
  * file and Relay syncs it; writing here would create a second writer and an
- * echo loop. The scene is persisted once when the binding lets go of a view.
+ * echo loop. The scene is persisted once when the binding lets go of its panes.
  */
 export class ExcalidrawBinding {
   private currentPath: string | null = null;
   private currentView: ExcalidrawViewLike | null = null;
   private currentApi: ExcalidrawApi | null = null;
+  /** Every open pane of the bound drawing, primary pane first. */
+  private panes: FoundExcalidrawView[] = [];
   private yElements: Y.Map<string> | null = null;
   private active = false;
 
@@ -102,8 +109,16 @@ export class ExcalidrawBinding {
       // transport log. Switching focus is not closing the drawing pane, and
       // unbinding here would stop remote elements exactly while the counters
       // are being watched. Do not bump the generation on this path: a queued
-      // remote apply must still run. Unbind only when that pane is gone.
-      if (this.active && this.currentView?.contentEl?.isConnected) return true;
+      // remote apply must still run. Unbind only when every pane is gone.
+      if (this.active && this.currentPath) {
+        const alive = this.alivePanes(
+          findExcalidrawViews(this.app, this.currentPath),
+        );
+        if (alive.length > 0) {
+          this.refreshPanes(alive);
+          return true;
+        }
+      }
       this.activationGen += 1;
       this.unbind(true);
       return false;
@@ -111,42 +126,31 @@ export class ExcalidrawBinding {
 
     const gen = ++this.activationGen;
 
-    let found = findExcalidrawView(this.app, file.path);
+    let found = this.alivePanes(findExcalidrawViews(this.app, file.path));
     for (
       let attempt = 0;
-      attempt < VIEW_WAIT_ATTEMPTS && !found;
+      attempt < VIEW_WAIT_ATTEMPTS && found.length === 0;
       attempt += 1
     ) {
       await wait(VIEW_WAIT_MS);
       if (gen !== this.activationGen) return false;
-      found = findExcalidrawView(this.app, file.path);
+      found = this.alivePanes(findExcalidrawViews(this.app, file.path));
     }
 
-    if (!found) {
+    if (found.length === 0) {
       this.unbind(true);
       return false;
     }
 
-    if (
-      this.active &&
-      this.currentPath === file.path &&
-      this.currentView === found.view &&
-      this.currentApi === found.api
-    ) {
+    if (this.active && this.currentPath === file.path) {
+      this.refreshPanes(found);
       return true;
     }
 
-    if (
-      this.currentPath !== file.path ||
-      this.currentView !== found.view ||
-      this.currentApi !== found.api
-    ) {
-      this.unbind(true);
-    }
+    if (this.active) this.unbind(true);
 
     this.currentPath = file.path;
-    this.currentView = found.view;
-    this.currentApi = found.api;
+    this.setPanes(found);
 
     const handle = this.transport.getDoc(file.path);
     try {
@@ -167,7 +171,7 @@ export class ExcalidrawBinding {
 
     if (gen !== this.activationGen) return false;
 
-    const api = found.api;
+    const api = found[0]!.api;
     const yElements = handle.doc.getMap<string>("excalidraw_elements");
     this.yElements = yElements;
     const initial = sceneElements(api);
@@ -184,30 +188,17 @@ export class ExcalidrawBinding {
           this.trackElement(element);
         }
       }, "initial_seed");
-    } else if (yElements.size > 0) {
       const remote = this.readRemoteElements(yElements);
-      const activeId = api.getAppState?.()?.editingElement?.id ?? undefined;
-      const reconciled = reconcileExcalidrawElements(
-        initial,
-        remote,
-        activeId,
-      );
-      const winners = remoteWinnerIds(reconciled, remote);
-
       this.isApplyingRemote = true;
       try {
-        api.updateScene({
-          elements: reconciled.filter((element) => !element.isDeleted),
-          commitToHistory: false,
-        });
-        for (const element of reconciled) {
-          if (element.id !== activeId && winners.has(element.id)) {
-            this.trackElement(element);
-          }
+        for (const pane of this.panes.slice(1)) {
+          this.applyRemoteToApi(pane.api, remote);
         }
       } finally {
         this.isApplyingRemote = false;
       }
+    } else if (yElements.size > 0) {
+      this.applyRemoteUpdate(yElements);
     }
 
     this.isSettling = true;
@@ -224,7 +215,7 @@ export class ExcalidrawBinding {
       ) {
         return;
       }
-      if (!this.currentView || !this.currentApi) return;
+      if (this.panes.length === 0) return;
       if (this.isPointerDown) {
         this.hasPendingRemote = true;
         return;
@@ -233,59 +224,7 @@ export class ExcalidrawBinding {
     };
     yElements.observe(this.yElementsObserver);
 
-    const viewDom = found.view.contentEl;
-    if (viewDom) {
-      const onPointerDown = () => {
-        this.isPointerDown = true;
-      };
-      const onPointerUp = () => {
-        this.isPointerDown = false;
-        const currentApi = this.currentApi;
-        if (currentApi) {
-          this.syncLocalChanges(currentApi, yElements);
-          // The stroke is complete: send its last version now instead of
-          // waiting for the batch window.
-          this.transport.flushNow();
-          if (this.hasPendingRemote) {
-            this.hasPendingRemote = false;
-            this.applyRemoteUpdate(currentApi, yElements);
-          }
-        }
-      };
-      const onBlur = () => {
-        if (!this.isPointerDown) return;
-        this.isPointerDown = false;
-        const currentApi = this.currentApi;
-        if (currentApi) {
-          this.syncLocalChanges(currentApi, yElements);
-          this.transport.flushNow();
-          if (this.hasPendingRemote) {
-            this.hasPendingRemote = false;
-            this.applyRemoteUpdate(currentApi, yElements);
-          }
-        }
-      };
-
-      viewDom.addEventListener("pointerdown", onPointerDown, {
-        passive: true,
-      });
-      viewDom.addEventListener("touchstart", onPointerDown, {
-        passive: true,
-      });
-      window.addEventListener("pointerup", onPointerUp, { passive: true });
-      window.addEventListener("touchend", onPointerUp, { passive: true });
-      window.addEventListener("pointercancel", onPointerUp, { passive: true });
-      window.addEventListener("blur", onBlur);
-
-      this.domCleanup = () => {
-        viewDom.removeEventListener("pointerdown", onPointerDown);
-        viewDom.removeEventListener("touchstart", onPointerDown);
-        window.removeEventListener("pointerup", onPointerUp);
-        window.removeEventListener("touchend", onPointerUp);
-        window.removeEventListener("pointercancel", onPointerUp);
-        window.removeEventListener("blur", onBlur);
-      };
-    }
+    this.attachPaneListeners(yElements);
 
     this.syncIntervalTimer = window.setInterval(() => {
       const currentApi = this.currentApi;
@@ -294,6 +233,117 @@ export class ExcalidrawBinding {
 
     this.active = true;
     return true;
+  }
+
+  /** Drop closed panes; a view without a connected element is gone. */
+  private alivePanes(
+    found: readonly FoundExcalidrawView[],
+  ): FoundExcalidrawView[] {
+    return found.filter((pane) => {
+      const dom = pane.view.contentEl;
+      return !dom || dom.isConnected;
+    });
+  }
+
+  private setPanes(alive: FoundExcalidrawView[]): void {
+    this.panes = alive;
+    const primary = alive[0];
+    this.currentView = primary?.view ?? null;
+    this.currentApi = primary?.api ?? null;
+  }
+
+  /**
+   * Follow pane opens, closes and focus changes on the same drawing without
+   * releasing the Yjs observer. New panes get the remote scene right away.
+   */
+  private refreshPanes(alive: FoundExcalidrawView[]): void {
+    const previousView = this.currentView;
+    const previousApi = this.currentApi;
+    const changed =
+      this.panes.length !== alive.length ||
+      alive.some(
+        (pane, index) =>
+          this.panes[index]?.view !== pane.view ||
+          this.panes[index]?.api !== pane.api,
+      );
+    const primaryChanged =
+      previousView !== alive[0]?.view || previousApi !== alive[0]?.api;
+    this.setPanes(alive);
+    if (!changed && !primaryChanged) return;
+    if (this.yElements) this.attachPaneListeners(this.yElements);
+    if (this.yElements && this.yElements.size > 0) {
+      this.applyRemoteUpdate(this.yElements);
+    }
+  }
+
+  /** Attach pointer and focus listeners to every pane plus one window set. */
+  private attachPaneListeners(yElements: Y.Map<string>): void {
+    this.detachPaneListeners();
+    const onPointerDown = () => {
+      this.isPointerDown = true;
+    };
+    const onPointerUp = () => {
+      this.isPointerDown = false;
+      const currentApi = this.currentApi;
+      if (!currentApi) return;
+      this.syncLocalChanges(currentApi, yElements);
+      // The stroke is complete: send its last version now instead of
+      // waiting for the batch window.
+      this.transport.flushNow();
+      if (this.hasPendingRemote) {
+        this.hasPendingRemote = false;
+        this.applyRemoteUpdate(yElements);
+      }
+    };
+    const onBlur = () => {
+      if (!this.isPointerDown) return;
+      this.isPointerDown = false;
+      const currentApi = this.currentApi;
+      if (!currentApi) return;
+      this.syncLocalChanges(currentApi, yElements);
+      this.transport.flushNow();
+      if (this.hasPendingRemote) {
+        this.hasPendingRemote = false;
+        this.applyRemoteUpdate(yElements);
+      }
+    };
+
+    const cleanups: (() => void)[] = [];
+    for (const pane of this.panes) {
+      const viewDom = pane.view.contentEl;
+      if (!viewDom) continue;
+      viewDom.addEventListener("pointerdown", onPointerDown, {
+        passive: true,
+      });
+      viewDom.addEventListener("touchstart", onPointerDown, {
+        passive: true,
+      });
+      cleanups.push(() => {
+        viewDom.removeEventListener("pointerdown", onPointerDown);
+        viewDom.removeEventListener("touchstart", onPointerDown);
+      });
+    }
+    window.addEventListener("pointerup", onPointerUp, { passive: true });
+    window.addEventListener("touchend", onPointerUp, { passive: true });
+    window.addEventListener("pointercancel", onPointerUp, { passive: true });
+    window.addEventListener("blur", onBlur);
+    cleanups.push(() => {
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("touchend", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
+      window.removeEventListener("blur", onBlur);
+    });
+
+    this.domCleanup = () => {
+      for (const cleanup of cleanups) cleanup();
+    };
+  }
+
+  private detachPaneListeners(): void {
+    if (this.domCleanup) {
+      this.domCleanup();
+      this.domCleanup = null;
+    }
   }
 
   destroy(): void {
@@ -315,38 +365,52 @@ export class ExcalidrawBinding {
       if (!this.remoteApplyQueued) return;
       this.remoteApplyQueued = false;
       if (gen !== this.activationGen) return;
-      const api = this.currentApi;
       const yElements = this.yElements;
-      if (!api || !yElements) return;
-      this.applyRemoteUpdate(api, yElements);
+      if (!this.currentApi || !yElements) return;
+      this.applyRemoteUpdate(yElements);
     });
   }
 
-  private applyRemoteUpdate(api: ExcalidrawApi, yElements: Y.Map<string>): void {
+  /**
+   * Apply the latest Yjs scene to every open pane of the bound drawing. The
+   * active element of each pane stays local through its own app state.
+   */
+  private applyRemoteUpdate(yElements: Y.Map<string>): void {
     // A direct apply covers the latest map, so a queued one would duplicate it.
     this.remoteApplyQueued = false;
     if (this.isApplyingRemote || !this.currentPath) return;
     this.hasPendingRemote = false;
 
-    const local = sceneElements(api);
-    const activeIds = this.activeElementIds(api);
     const remote = this.readRemoteElements(yElements);
-    const reconciled = reconcileExcalidrawElements(local, remote, activeIds);
-    const winners = remoteWinnerIds(reconciled, remote);
-
     this.isApplyingRemote = true;
     try {
-      api.updateScene({
-        elements: reconciled.filter((element) => !element.isDeleted),
-        commitToHistory: false,
-      });
-      for (const element of reconciled) {
-        if (!activeIds.has(element.id) && winners.has(element.id)) {
-          this.trackElement(element);
-        }
+      for (const pane of this.panes) {
+        const dom = pane.view.contentEl;
+        if (dom && !dom.isConnected) continue;
+        this.applyRemoteToApi(pane.api, remote);
       }
     } finally {
       this.isApplyingRemote = false;
+    }
+  }
+
+  private applyRemoteToApi(
+    api: ExcalidrawApi,
+    remote: readonly ExcalidrawElementStub[],
+  ): void {
+    const local = sceneElements(api);
+    const activeIds = this.activeElementIds(api);
+    const reconciled = reconcileExcalidrawElements(local, remote, activeIds);
+    const winners = remoteWinnerIds(reconciled, remote);
+
+    api.updateScene({
+      elements: reconciled.filter((element) => !element.isDeleted),
+      commitToHistory: false,
+    });
+    for (const element of reconciled) {
+      if (!activeIds.has(element.id) && winners.has(element.id)) {
+        this.trackElement(element);
+      }
     }
   }
 
@@ -371,7 +435,7 @@ export class ExcalidrawBinding {
     // deletion of every drawing. Reapply remote instead of broadcasting it.
     if (elements.length === 0) {
       if (yElements.size > 0 && !this.isSettling) {
-        this.applyRemoteUpdate(api, yElements);
+        this.applyRemoteUpdate(yElements);
       }
       return;
     }
@@ -381,7 +445,7 @@ export class ExcalidrawBinding {
     // newer transport state.
     if (this.needsInitialReconcile) {
       this.needsInitialReconcile = false;
-      this.applyRemoteUpdate(api, yElements);
+      this.applyRemoteUpdate(yElements);
       return;
     }
 
@@ -574,12 +638,7 @@ export class ExcalidrawBinding {
       this.syncIntervalTimer = null;
     }
 
-    if (this.domCleanup) {
-      this.domCleanup();
-      this.domCleanup = null;
-    }
-
-    const view = this.currentView;
+    this.detachPaneListeners();
 
     if (this.yElementsObserver && this.yElements) {
       this.yElements.unobserve(this.yElementsObserver);
@@ -587,7 +646,9 @@ export class ExcalidrawBinding {
     this.yElementsObserver = null;
     this.yElements = null;
 
-    if (saveScene) this.persist(view);
+    if (saveScene) {
+      for (const pane of this.panes) this.persist(pane.view);
+    }
     // Keep the per-drawing Y.Doc in the transport for the whole session. The
     // next activation must see the log state; destroying it here and merely
     // re-creating an empty doc would lose every update already in the log.
@@ -596,6 +657,7 @@ export class ExcalidrawBinding {
     this.currentPath = null;
     this.currentView = null;
     this.currentApi = null;
+    this.panes = [];
     this.active = false;
     this.isPointerDown = false;
     this.hasPendingRemote = false;

@@ -5,10 +5,14 @@ export interface ConfirmOptions {
   body: string;
   confirmText: string;
   onConfirm: () => void;
+  /** Called when the modal closes without a confirmation. */
+  onCancel?: () => void;
 }
 
 /** A two-button confirmation for a setting with a consequence. */
 export class ConfirmModal extends Modal {
+  private decided = false;
+
   constructor(
     app: App,
     private readonly options: ConfirmOptions,
@@ -21,13 +25,18 @@ export class ConfirmModal extends Modal {
     this.contentEl.createEl("p", { text: this.options.body });
     new Setting(this.contentEl)
       .addButton((button) =>
-        button.setButtonText("Cancel").onClick(() => this.close()),
+        button.setButtonText("Cancel").onClick(() => {
+          this.decided = true;
+          this.options.onCancel?.();
+          this.close();
+        }),
       )
       .addButton((button) =>
         button
           .setButtonText(this.options.confirmText)
           .setWarning()
           .onClick(() => {
+            this.decided = true;
             this.close();
             this.options.onConfirm();
           }),
@@ -36,5 +45,9 @@ export class ConfirmModal extends Modal {
 
   override onClose(): void {
     this.contentEl.empty();
+    if (!this.decided) {
+      this.decided = true;
+      this.options.onCancel?.();
+    }
   }
 }

@@ -30,7 +30,9 @@ export interface LogCandidate {
 /** Whether the file contains at least one readable Yjs record. */
 export function hasLogRecords(text: string | null): boolean {
   if (text === null) return false;
-  return parseLog(text).records.length > 0;
+  const parsed = parseLog(text);
+  // Encrypted lines without the key still prove the log holds records.
+  return parsed.records.length > 0 || (parsed.locked ?? 0) > 0;
 }
 
 /**

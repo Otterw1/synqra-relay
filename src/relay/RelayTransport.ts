@@ -1,6 +1,12 @@
 import * as Y from "yjs";
 import { mergeLogText } from "./CompactionBackup";
 import {
+  CONTROL_ARRAY_KEY,
+  currentEpoch,
+  parseControlEntries,
+  type ControlEntry,
+} from "./ProtocolControl";
+import {
   createStateSummary,
   mergeStateSummary,
   repairUpdate,
@@ -18,12 +24,18 @@ import {
   type CompactableDoc,
 } from "./LogCompaction";
 import {
+  CONTROL_DOC_ID,
   encodeLine,
   encodeUpdate,
+  isControlDoc,
   parseLog,
   planReplay,
   type LogRecord,
 } from "./RelayLogCodec";
+import {
+  decodeJournalUpdate,
+  type JournalEntry,
+} from "./UnsentJournal";
 
 export interface DocHandle {
   doc: Y.Doc;
@@ -45,6 +57,7 @@ export type CompactionOutcome =
   | "already-compact"
   | "busy"
   | "unavailable"
+  | "locked"
   | "backup-failed"
   | "verification-failed"
   | "rolled-back"
@@ -56,6 +69,16 @@ export interface CompactionOptions {
    * is stored. Throwing aborts before anything is replaced.
    */
   beforeReplace?: (original: string) => Promise<void>;
+  /**
+   * Fenced clear: pending local edits are absorbed into the snapshot, and
+   * only outbox lines or unconfirmed data lines count as busy.
+   */
+  fenced?: boolean;
+  /**
+   * Runs inside the control document's transaction right before the snapshot
+   * is encoded (protocol prune plus the new epoch entry).
+   */
+  prepareControl?: (log: Y.Array<unknown>) => void;
 }
 
 export type RestoreOutcome =
@@ -65,6 +88,7 @@ export type RestoreOutcome =
   | "unreadable"
   | "busy"
   | "unavailable"
+  | "locked"
   | "backup-failed"
   | "rolled-back"
   | "rollback-failed";
@@ -89,6 +113,7 @@ type ReplacementOutcome =
   | "rollback-failed";
 
 export interface TransportStats {
+  /** Drawings in the session, excluding the reserved control document. */
   docs: number;
   pending: number;
   lines: number;
@@ -100,6 +125,22 @@ export interface TransportStats {
   stuckRepairs: number;
   loaded: boolean;
   sinkOpen: boolean;
+  /** Approximate log text size, for the size warning and diagnostics. */
+  bytes?: number;
+  /** Encrypted lines this session's key could not decrypt. */
+  locked?: number;
+  frozen?: boolean;
+}
+
+/** One drawing's line in the diagnostics report. */
+export interface DocumentReport {
+  docId: string;
+  records: number;
+  bytes: number;
+  unsentStructs: number;
+  unsentTombstones: number;
+  unresolved: boolean;
+  stuck: boolean;
 }
 
 /** `S(d)` and `U(d)` for one document, for diagnostics and tests. */
@@ -150,6 +191,8 @@ interface RepairState {
 
 interface UnconfirmedLine {
   line: string;
+  /** Document the line belongs to; null for a retried outbox line. */
+  docId: string | null;
   attempts: number;
   checks: number;
   /** One immediate re-append per line; the timer handles the rest. */
@@ -199,6 +242,11 @@ export class RelayTransport {
   private flushTimer: ReturnType<typeof setTimeout> | null = null;
   private lostLineTimer: ReturnType<typeof setTimeout> | null = null;
   private destroyed = false;
+  private logKey: Uint8Array | null = null;
+  private locked = 0;
+  private frozenUntil: number | null = null;
+  private frozenBaseEpoch: number | null = null;
+  private freezeTimer: ReturnType<typeof setTimeout> | null = null;
 
   private lineCount = 0;
   private applied = 0;
@@ -216,6 +264,18 @@ export class RelayTransport {
    * transport has no UI, so the plugin turns this into a notice.
    */
   onRepairStuck: ((docId: string, reason: RepairFailure) => void) | null = null;
+  /** A local (non-control) update was queued; the journal persists it. */
+  onLocalQueued:
+    | ((docId: string, key: string, update: Uint8Array) => void)
+    | null = null;
+  /** These record keys are present in the ingested log text. */
+  onRecordConfirmed: ((keys: readonly string[]) => void) | null = null;
+  /** A compaction replaced the log; journaled updates are now inside it. */
+  onCompacted: (() => void) | null = null;
+  /** The transport log finished its initial load. */
+  onLoaded: (() => void) | null = null;
+  /** Control entries or the epoch changed; the protocol layer reacts. */
+  onProtocolChange: (() => void) | null = null;
 
   constructor(
     private readonly batchMs = 50,
@@ -281,6 +341,11 @@ export class RelayTransport {
         continue;
       }
       result.unsent.push(docId);
+
+      if (this.isFrozen() && !isControlDoc(docId)) {
+        result.deferred += 1;
+        continue;
+      }
 
       if (this.pending.has(docId)) {
         result.deferred += 1;
@@ -355,11 +420,20 @@ export class RelayTransport {
   async compact(options: CompactionOptions = {}): Promise<CompactionOutcome> {
     const sink = this.sink;
     if (this.destroyed || !sink || !this.loaded) return "unavailable";
-    if (this.hasInFlight()) return "busy";
+    if (this.locked > 0) return "locked";
+    const busy = (): boolean =>
+      options.fenced ? this.hasDataInFlightForFence() : this.hasInFlight();
+    if (busy()) return "busy";
 
     const original = this.readText(sink);
     if (original === null) return "unavailable";
-    if (buildCompactedLog(this.documents()).text === original) {
+    // A fenced clear always runs prepareControl so an existing compact log
+    // without an epoch entry still gains one; only the plain path can stop
+    // here before the backup.
+    if (
+      !options.prepareControl &&
+      buildCompactedLog(this.documents(), this.logKey).text === original
+    ) {
       return "already-compact";
     }
 
@@ -376,13 +450,22 @@ export class RelayTransport {
     if (this.destroyed || this.sink !== sink || !this.loaded) {
       return "unavailable";
     }
-    if (this.hasInFlight() || this.readText(sink) !== original) return "busy";
+    if (busy() || this.readText(sink) !== original) return "busy";
+
+    if (options.prepareControl) {
+      const controlDoc = this.getDoc(CONTROL_DOC_ID).doc;
+      controlDoc.transact(() => {
+        options.prepareControl?.(
+          controlDoc.getArray<unknown>(CONTROL_ARRAY_KEY),
+        );
+      }, "control_prepare");
+    }
 
     // Rebuild from the documents as they are now. A remote update can arrive
     // during the backup and its line can then be removed by a resync; the
     // update is still in the documents, so the snapshot must include it.
     const docs = this.documents();
-    const compacted = buildCompactedLog(docs);
+    const compacted = buildCompactedLog(docs, this.logKey);
     if (!verifyCompactedLog(compacted.records, docs)) {
       return "verification-failed";
     }
@@ -410,13 +493,22 @@ export class RelayTransport {
     if (this.destroyed || !sink || !this.loaded) {
       return { outcome: "unavailable", added: 0, skipped: 0 };
     }
+    if (this.locked > 0) {
+      return { outcome: "locked", added: 0, skipped: 0 };
+    }
     if (this.hasInFlight()) return { outcome: "busy", added: 0, skipped: 0 };
 
     const current = this.readText(sink);
     if (current === null) {
       return { outcome: "unavailable", added: 0, skipped: 0 };
     }
-    const merged = mergeLogText(current, backupText);
+    // A backup can contain encrypted lines from a different passphrase. Do
+    // not let mergeLogText silently drop them and report "already-present".
+    const backupParsed = parseLog(backupText, this.logKey);
+    if ((backupParsed.locked ?? 0) > 0) {
+      return { outcome: "locked", added: 0, skipped: 0 };
+    }
+    const merged = mergeLogText(current, backupText, this.logKey);
     if (merged.added === 0) {
       return {
         outcome:
@@ -604,12 +696,16 @@ export class RelayTransport {
       text.startsWith(this.lastText)
         ? text.slice(this.lastText.length)
         : null;
-    const parsed = parseLog(suffix ?? text);
+    const parsed = parseLog(suffix ?? text, this.logKey);
     const fullParse = suffix === null;
+    const sawControl = parsed.records.some((record) =>
+      isControlDoc(record.docId),
+    );
 
     if (fullParse) {
       this.lineCount = parsed.records.length;
       this.skipped = parsed.skipped;
+      this.locked = parsed.locked ?? 0;
       for (const record of parsed.records) {
         if (this.isCorrupt(record)) this.skipped += 1;
       }
@@ -617,6 +713,7 @@ export class RelayTransport {
       // Local appends already counted their line when the sink took them.
       this.lineCount += parsed.records.length;
       this.skipped += parsed.skipped;
+      this.locked += parsed.locked ?? 0;
     }
     this.lastText = text;
 
@@ -637,6 +734,11 @@ export class RelayTransport {
     // skip the whole-text scan on the common path.
     if (suffix === null) this.checkUnconfirmedAgainst(text);
 
+    // Confirm journal entries only after a record is known to apply. A
+    // grammatically valid line with unusable Yjs bytes must not remove the
+    // only local copy of an update.
+    const confirmedKeys = new Set<string>();
+
     for (const [docId, records] of planReplay(parsed.records)) {
       const handle = this.getDoc(docId);
       let seen = this.seen.get(docId);
@@ -647,7 +749,10 @@ export class RelayTransport {
 
       const fresh: LogRecord[] = [];
       for (const record of records) {
-        if (seen.has(record.key)) continue;
+        if (seen.has(record.key)) {
+          confirmedKeys.add(record.key);
+          continue;
+        }
         if (this.isCorrupt(record)) continue;
         if (seen.size >= MAX_SEEN_KEYS) seen.clear();
         seen.add(record.key);
@@ -663,6 +768,7 @@ export class RelayTransport {
           try {
             Y.applyUpdate(handle.doc, record.update, REMOTE_ORIGIN);
             this.applied += 1;
+            confirmedKeys.add(record.key);
             if (!fullParse) {
               const summary = this.summariseRecord(record.key, record.update);
               if (summary) this.addTextSummary(docId, summary);
@@ -678,6 +784,10 @@ export class RelayTransport {
       }, REMOTE_ORIGIN);
     }
 
+    if (confirmedKeys.size > 0) {
+      this.onRecordConfirmed?.([...confirmedKeys]);
+    }
+
     if (fullParse) {
       // A full parse can lose records that a resync removed. Rebuild what the
       // text carries from the parsed records, then check whether anything the
@@ -686,6 +796,7 @@ export class RelayTransport {
       this.requestRepairCheck();
     }
 
+    const wasLoaded = this.loaded;
     if (clear && !this.loaded) {
       this.loaded = true;
       this.resolveWaiters();
@@ -695,6 +806,22 @@ export class RelayTransport {
     // Draining during a remote apply would append lines while Relay has
     // `saving = true`, so its patched requestSave would silently skip the diff.
     if (clear) this.drainOutbox();
+
+    // Once a newer epoch entry is applied, a frozen peer thaws and publishes
+    // what it held back. Defer the appends out of this ingest call: Relay has
+    // its save guard around remote applies.
+    let thawed = false;
+    if (this.frozenBaseEpoch !== null) {
+      const epoch = currentEpoch(
+        parseControlEntries(this.controlEntries()).entries,
+      ).epoch;
+      if (epoch > this.frozenBaseEpoch) {
+        this.thawOnEpoch();
+        thawed = true;
+      }
+    }
+    if (clear && !wasLoaded) this.onLoaded?.();
+    if (clear || sawControl || thawed) this.onProtocolChange?.();
   }
 
   /** Flush pending batches now; used before releasing a document or unloading. */
@@ -713,7 +840,7 @@ export class RelayTransport {
       pendingUpdates += updates.length;
     }
     return {
-      docs: this.docs.size,
+      docs: this.dataDocumentCount(),
       pending: pendingUpdates + this.outbox.length,
       lines: this.lineCount,
       applied: this.applied,
@@ -724,7 +851,184 @@ export class RelayTransport {
       stuckRepairs: this.stuckRepairs,
       loaded: this.loaded,
       sinkOpen: this.sink?.isOpen() ?? false,
+      bytes: this.lastText.length,
+      locked: this.locked,
+      frozen: this.isFrozen(),
     };
+  }
+
+  private dataDocumentCount(): number {
+    let count = 0;
+    for (const docId of this.docs.keys()) {
+      if (!isControlDoc(docId)) count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * Optional payload encryption key for lines written from now on. A loaded
+   * log is parsed again so a passphrase entered after the view opened can
+   * decrypt its lines without a reload.
+   */
+  setLogKey(key: Uint8Array | null): void {
+    this.logKey = key;
+    if (this.destroyed || !this.loaded || !this.sink) return;
+    const text = this.readText(this.sink);
+    if (text === null) return;
+    this.ingest(text, true);
+  }
+
+  /** Current log text from the view, or an empty string when unavailable. */
+  currentText(): string {
+    if (!this.sink) return "";
+    return this.readText(this.sink) ?? "";
+  }
+
+  /** True when the current text already equals a plain snapshot of the docs. */
+  isCompactSnapshot(): boolean {
+    if (this.destroyed || !this.sink || !this.loaded) return false;
+    const original = this.readText(this.sink);
+    if (original === null) return false;
+    return buildCompactedLog(this.documents(), this.logKey).text === original;
+  }
+
+  /** Hold data-document appends until `untilMs` or a newer epoch entry. */
+  setFrozen(untilMs: number | null, baseEpoch = 0): void {
+    if (this.destroyed) return;
+    if (untilMs === null) {
+      if (this.frozenUntil === null && this.freezeTimer === null) return;
+      this.thaw();
+      return;
+    }
+    this.frozenUntil = Math.max(this.frozenUntil ?? 0, untilMs);
+    this.frozenBaseEpoch = Math.max(this.frozenBaseEpoch ?? 0, baseEpoch);
+    if (this.freezeTimer !== null) clearTimeout(this.freezeTimer);
+    const delay = Math.max(0, this.frozenUntil - performance.now()) + 5;
+    this.freezeTimer = setTimeout(() => {
+      this.freezeTimer = null;
+      if (this.frozenUntil !== null && performance.now() >= this.frozenUntil) {
+        this.thaw();
+      }
+    }, delay);
+  }
+
+  isFrozen(): boolean {
+    return this.frozenUntil !== null && performance.now() < this.frozenUntil;
+  }
+
+  /** True when a data line is queued, waiting for confirmation or unconfirmed. */
+  hasDataInFlight(): boolean {
+    for (const docId of this.pending.keys()) {
+      if (!isControlDoc(docId)) return true;
+    }
+    for (const entry of this.outbox) {
+      if (entry.docId === null || !isControlDoc(entry.docId)) return true;
+    }
+    for (const entry of this.unconfirmed.values()) {
+      if (entry.docId === null || !isControlDoc(entry.docId)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Busy test for a fenced clear: pending local edits are absorbed into the
+   * snapshot, so only outbox lines and unconfirmed data lines block it.
+   */
+  hasDataInFlightForFence(): boolean {
+    for (const entry of this.outbox) {
+      if (entry.docId === null || !isControlDoc(entry.docId)) return true;
+    }
+    for (const entry of this.unconfirmed.values()) {
+      if (entry.docId === null || !isControlDoc(entry.docId)) return true;
+    }
+    return false;
+  }
+
+  /** Raw values of the control document's entries, oldest first. */
+  controlEntries(): unknown[] {
+    return this.getDoc(CONTROL_DOC_ID)
+      .doc.getArray<unknown>(CONTROL_ARRAY_KEY)
+      .toArray();
+  }
+
+  /**
+   * Append one validated control entry and put it in the view immediately.
+   * Control writes are exempt from a freeze. Returns false only when the
+   * transport is destroyed.
+   */
+  appendControl(entry: ControlEntry): boolean {
+    if (this.destroyed) return false;
+    const doc = this.getDoc(CONTROL_DOC_ID).doc;
+    const log = doc.getArray<unknown>(CONTROL_ARRAY_KEY);
+    doc.transact(() => {
+      log.push([entry]);
+    }, "control");
+    this.flush();
+    this.drainOutbox();
+    return true;
+  }
+
+  /** True when the given record key is already applied from this log. */
+  hasSeenKey(key: string): boolean {
+    for (const keys of this.seen.values()) {
+      if (keys.has(key)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Re-apply journaled updates and queue them for the log again. Called once
+   * after the log has loaded, so the publications land in a loaded view.
+   */
+  restoreQueuedUpdates(entries: readonly JournalEntry[]): number {
+    if (this.destroyed) return 0;
+    let applied = 0;
+    for (const entry of entries) {
+      if (isControlDoc(entry.docId)) continue;
+      const update = decodeJournalUpdate(entry.update);
+      if (!update || update.length === 0) continue;
+      const handle = this.getDoc(entry.docId);
+      try {
+        Y.applyUpdate(handle.doc, update, "journal_restore");
+        applied += 1;
+      } catch {
+        // A damaged journal entry must not stop the others.
+      }
+    }
+    return applied;
+  }
+
+  /** Per-drawing record counts, sizes and history state for diagnostics. */
+  documentReports(): DocumentReport[] {
+    const parsed = parseLog(this.lastText, this.logKey);
+    const pages = new Map<string, { records: number; bytes: number }>();
+    for (const record of parsed.records) {
+      if (isControlDoc(record.docId)) continue;
+      const page = pages.get(record.docId) ?? { records: 0, bytes: 0 };
+      page.records += 1;
+      page.bytes += record.update.length + 48 + record.docId.length;
+      pages.set(record.docId, page);
+    }
+    const ids = new Set<string>(pages.keys());
+    for (const docId of this.docs.keys()) {
+      if (!isControlDoc(docId)) ids.add(docId);
+    }
+    const reports: DocumentReport[] = [];
+    for (const docId of ids) {
+      const state = this.documentState(docId);
+      const page = pages.get(docId) ?? { records: 0, bytes: 0 };
+      reports.push({
+        docId,
+        records: page.records,
+        bytes: page.bytes,
+        unsentStructs: state?.unsent.structs.length ?? 0,
+        unsentTombstones: state?.unsent.tombstones.length ?? 0,
+        unresolved: state?.summary.unresolved ?? false,
+        stuck: this.repairStates.get(docId)?.stuck ?? false,
+      });
+    }
+    reports.sort((left, right) => left.docId.localeCompare(right.docId));
+    return reports;
   }
 
   /**
@@ -755,6 +1059,9 @@ export class RelayTransport {
       updates.push(update);
     } else {
       this.pending.set(path, [update]);
+    }
+    if (!isControlDoc(path)) {
+      this.onLocalQueued?.(path, encodeUpdate(update), update);
     }
     if (this.sink) this.scheduleFlush();
   }
@@ -810,6 +1117,16 @@ export class RelayTransport {
     }
   }
 
+  private dropInFlight(): void {
+    if (this.flushTimer !== null) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    this.clearUnconfirmed();
+    this.pending.clear();
+    this.outbox.length = 0;
+  }
+
   private recordCompaction(
     records: readonly LogRecord[],
     text: string,
@@ -817,10 +1134,14 @@ export class RelayTransport {
     this.lastText = text;
     this.lineCount = records.length;
     this.skipped = 0;
+    this.locked = 0;
     this.corrupt.clear();
     this.textSummaries.clear();
     this.repairStates.clear();
     this.repairNeeded = false;
+    // The snapshot carries the full state of every document, including
+    // pending local edits, so queued and unconfirmed lines are now redundant.
+    this.dropInFlight();
 
     // The snapshot lines are our own state. Mark them seen so Relay's echo
     // does not count them as remote updates applied from the log, and rebuild
@@ -836,6 +1157,7 @@ export class RelayTransport {
       const summary = this.summariseRecord(record.key, record.update);
       if (summary) this.addTextSummary(record.docId, summary);
     }
+    this.onCompacted?.();
   }
 
   private scheduleFlush(): void {
@@ -849,8 +1171,10 @@ export class RelayTransport {
 
   private flush(): void {
     if (this.destroyed) return;
+    const frozen = this.isFrozen();
 
     for (const [path, updates] of [...this.pending]) {
+      if (frozen && !isControlDoc(path)) continue;
       this.pending.delete(path);
       if (updates.length === 0) continue;
 
@@ -869,9 +1193,9 @@ export class RelayTransport {
     const key = encodeUpdate(update);
     const summary = this.summariseRecord(key, update);
     this.markSeen(path, key);
-    const line = encodeLine(path, update);
+    const line = encodeLine(path, update, this.logKey);
     if (this.append(line, key, path)) {
-      this.trackLocalLine(key, line);
+      this.trackLocalLine(key, line, path);
       if (summary) this.addTextSummary(path, summary);
     }
   }
@@ -958,8 +1282,9 @@ export class RelayTransport {
     const sink = this.sink;
     const text = sink ? this.readText(sink) : null;
     if (text === null) return;
-    const parsed = parseLog(text);
+    const parsed = parseLog(text, this.logKey);
     this.lineCount = parsed.records.length;
+    this.locked = parsed.locked ?? 0;
     this.rebuildTextSummaries(parsed.records);
   }
 
@@ -994,10 +1319,10 @@ export class RelayTransport {
   private publishRepair(docId: string, update: Uint8Array): boolean {
     const key = encodeUpdate(update);
     const summary = this.summariseRecord(key, update);
-    const line = encodeLine(docId, update);
+    const line = encodeLine(docId, update, this.logKey);
     this.markSeen(docId, key);
     if (!this.append(line, key, docId)) return false;
-    this.trackLocalLine(key, line);
+    this.trackLocalLine(key, line, docId);
 
     const text = this.sink ? this.readText(this.sink) : null;
     if (text === null || !text.includes(line)) {
@@ -1005,7 +1330,7 @@ export class RelayTransport {
       // already counted it, so correct the count to what the text really
       // holds, rebuild `T`, and let the repair budget decide when to stop.
       if (text !== null) {
-        const parsed = parseLog(text);
+        const parsed = parseLog(text, this.logKey);
         this.lineCount = parsed.records.length;
         this.rebuildTextSummaries(parsed.records);
       }
@@ -1031,25 +1356,35 @@ export class RelayTransport {
   private drainOutbox(): void {
     const sink = this.sink;
     if (!sink) return;
+    const frozen = this.isFrozen();
+    const remaining: OutboxLine[] = [];
+    let blocked = false;
 
-    while (this.outbox.length > 0) {
-      const entry = this.outbox[0];
-      if (!entry) break;
+    for (const entry of this.outbox) {
+      const allowed = !(
+        frozen && !(entry.docId !== null && isControlDoc(entry.docId))
+      );
+      if (blocked || !allowed) {
+        remaining.push(entry);
+        continue;
+      }
       try {
         sink.append(entry.line);
-        this.outbox.shift();
         this.noteLocalAppend();
         if (entry.key) {
-          this.trackLocalLine(entry.key, entry.line);
+          this.trackLocalLine(entry.key, entry.line, entry.docId);
           if (entry.docId) {
             const summary = this.recordSummaries.get(entry.key);
             if (summary) this.addTextSummary(entry.docId, summary);
           }
         }
       } catch {
-        break;
+        blocked = true;
+        remaining.push(entry);
       }
     }
+    this.outbox.length = 0;
+    this.outbox.push(...remaining);
   }
 
   /**
@@ -1059,10 +1394,15 @@ export class RelayTransport {
    * sent lines under observation for a short time and re-append one that
    * disappears. Yjs updates are idempotent, so a duplicate is harmless.
    */
-  private trackLocalLine(key: string, line: string): void {
+  private trackLocalLine(
+    key: string,
+    line: string,
+    docId: string | null,
+  ): void {
     if (this.destroyed || this.unconfirmed.has(key)) return;
     const entry: UnconfirmedLine = {
       line,
+      docId,
       attempts: 0,
       checks: 0,
       fastRetried: false,
@@ -1112,6 +1452,14 @@ export class RelayTransport {
 
   private retryMissingLine(key: string, entry: UnconfirmedLine): void {
     if (this.destroyed || this.unconfirmed.get(key) !== entry) return;
+    if (
+      this.isFrozen() &&
+      !(entry.docId !== null && isControlDoc(entry.docId))
+    ) {
+      // Hold the retry until the thaw; a freeze must not burn attempts.
+      this.scheduleConfirmation(key, entry);
+      return;
+    }
     if (entry.attempts >= MAX_RETRIES) {
       this.dropped += 1;
       this.clearConfirmation(entry);
@@ -1124,7 +1472,7 @@ export class RelayTransport {
     }
 
     entry.attempts += 1;
-    this.resend(entry.line);
+    this.resend(entry.line, entry.docId);
     this.scheduleConfirmation(key, entry);
   }
 
@@ -1160,7 +1508,7 @@ export class RelayTransport {
     this.retryMissingLine(key, entry);
   }
 
-  private resend(line: string): void {
+  private resend(line: string, docId: string | null): void {
     if (this.destroyed) return;
     this.retries += 1;
     if (this.sink) {
@@ -1172,7 +1520,7 @@ export class RelayTransport {
         // Fall through to the outbox.
       }
     }
-    this.outbox.push({ line, key: null, docId: null });
+    this.outbox.push({ line, key: null, docId });
   }
 
   private resumeConfirmations(): void {
@@ -1209,6 +1557,37 @@ export class RelayTransport {
     this.unconfirmed.clear();
   }
 
+  private clearFreeze(): void {
+    if (this.freezeTimer !== null) {
+      clearTimeout(this.freezeTimer);
+      this.freezeTimer = null;
+    }
+    this.frozenUntil = null;
+    this.frozenBaseEpoch = null;
+  }
+
+  /** End a freeze and publish everything that was held back. */
+  private thaw(): void {
+    this.clearFreeze();
+    this.flush();
+    this.drainOutbox();
+    this.resumeConfirmations();
+    if (this.pending.size > 0 || this.outbox.length > 0) {
+      this.scheduleFlush();
+    }
+    this.requestRepairCheck(0);
+  }
+
+  /** End a freeze when a newer epoch arrived; appends wait for the timer. */
+  private thawOnEpoch(): void {
+    this.clearFreeze();
+    if (this.pending.size > 0 || this.outbox.length > 0) {
+      this.scheduleFlush();
+    }
+    this.resumeConfirmations();
+    this.requestRepairCheck();
+  }
+
   private clearParsedState(): void {
     if (this.flushTimer !== null) {
       clearTimeout(this.flushTimer);
@@ -1222,6 +1601,8 @@ export class RelayTransport {
       clearTimeout(this.repairCheckTimer);
       this.repairCheckTimer = null;
     }
+    this.clearFreeze();
+    this.locked = 0;
     this.clearUnconfirmed();
     this.clearDocuments();
     this.textSummaries.clear();

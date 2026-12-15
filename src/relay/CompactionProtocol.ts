@@ -12,8 +12,9 @@ import * as Y from "yjs";
  * a hole. Every summary here therefore carries the delete set and struct
  * ranges, and a document summary says whether it is resolved.
  *
- * Epochs, acknowledgements and the fenced clear are later phases. Nothing in
- * this module appends a control entry or decides that a clear may run.
+ * Epochs, acknowledgements and the fenced clear live in ProtocolControl.ts,
+ * FencedClear.ts and FencedPeer.ts. Nothing in this module appends a control
+ * entry or decides that a clear may run.
  */
 
 /** A half-open range of Yjs clocks: `[clock, clock + len)`. */

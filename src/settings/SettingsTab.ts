@@ -51,6 +51,7 @@ type PathInput = { setValue(value: string): void };
 
 export class SettingsTab extends PluginSettingTab {
   private draftLogPath: string | null = null;
+  private draftPassphrase: string | null = null;
   private folderSuggest: FolderSuggest | null = null;
   private pathRequest = 0;
 
@@ -72,7 +73,7 @@ export class SettingsTab extends PluginSettingTab {
       text: "The log file must live in a folder Relay shares.",
     });
     warning.createEl("p", {
-      text: "Relay's public API cannot tell this plugin which folders are shared. If the log is outside a shared folder, the view still saves locally but nothing reaches another device. The log contains base64-encoded drawing data; anyone who can read the shared folder can read it.",
+      text: "Relay's public API cannot tell this plugin which folders are shared. If the log is outside a shared folder, the view still saves locally but nothing reaches another device. The log contains base64-encoded drawing data unless a passphrase is set; anyone who can read the shared folder can read unencrypted lines.",
     });
 
     new Setting(containerEl)
@@ -135,16 +136,109 @@ export class SettingsTab extends PluginSettingTab {
           }),
       );
 
+    new Setting(containerEl)
+      .setName("Check setup")
+      .setDesc(
+        "Checks that Relay is available, the log file exists, the transport view is loaded, and whether Relay's saved settings list the log folder as shared. Relay's public API cannot confirm attachment; the satellite button stays the final check.",
+      )
+      .addButton((button) =>
+        button.setButtonText("Check setup").onClick(async () => {
+          await this.plugin.showSetupCheck();
+        }),
+      );
+
+    new Setting(containerEl).setName("Encryption").setHeading();
+    containerEl.createEl("p", {
+      cls: "setting-item-description",
+      text: "Optional. With a passphrase, each new log line is encrypted with AES-256-GCM before it is written. All devices that share the log must use the same passphrase. Older lines keep their old format until the log is cleared; clearing rewrites them with the current passphrase. If the passphrase is missing or wrong, encrypted lines are counted as locked and clearing or restoring is refused so the log is not overwritten with an empty snapshot. The passphrase is stored in this plugin's local settings file.",
+    });
+    new Setting(containerEl)
+      .setName("Log passphrase")
+      .setDesc(
+        "Leave empty for plaintext lines. Press outside the field or close settings to apply. After a change, clear the log to re-encrypt existing lines, and use the same passphrase on every device.",
+      )
+      .addText((text) => {
+        text
+          .setPlaceholder("no passphrase (plaintext log)")
+          .setValue(this.draftPassphrase ?? this.plugin.settings.logPassphrase);
+        text.inputEl.type = "password";
+        text.onChange((value) => {
+          this.draftPassphrase = value;
+        });
+        text.inputEl.addEventListener("blur", () => {
+          this.commitPassphrase(text);
+        });
+      });
+
+    new Setting(containerEl).setName("Multi-device clearing").setHeading();
+    containerEl.createEl("p", {
+      cls: "setting-item-description",
+      text: "When the protocol is on, a clear asks every known device to publish its history first, waits for acknowledgements, and rewrites the log with a new epoch entry. A device that stays silent blocks an automatic clear; a manual clear can list it as skipped after a confirmation. A paused protocol cannot check other devices: automatic clear is blocked and a manual clear behaves like an old local clear.",
+    });
+    new Setting(containerEl)
+      .setName("Multi-device clear protocol")
+      .setDesc(
+        "On by default. Turn it off only to temporarily stop announcements and acknowledgements; other devices may then refuse to clear until they clear anyway or forget this device.",
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.multiDeviceProtocol)
+          .onChange((value) => {
+            this.plugin.settings.multiDeviceProtocol = value;
+            void this.plugin.saveSettings();
+            this.display();
+          }),
+      );
+    const statuses = this.plugin.protocolDeviceStatuses();
+    const selfId = this.plugin.settings.deviceId;
+    const devicesEl = containerEl.createDiv({ cls: "synqra-relay-devices" });
+    if (statuses.length === 0) {
+      devicesEl.createEl("p", {
+        cls: "setting-item-description",
+        text: "No devices announced yet. Open the transport view on each device; this device announces itself when the log loads.",
+      });
+    } else {
+      for (const status of statuses) {
+        const isSelf = status.deviceId === selfId;
+        const row = new Setting(devicesEl)
+          .setName(
+            `${isSelf ? "This device" : "Device"} ${status.deviceId.slice(0, 8)}`,
+          )
+          .setDesc(
+            `Last epoch ${status.lastEpoch > 0 ? status.lastEpoch : "none"}${
+              status.lastSeen !== null
+                ? `, last seen ${new Date(status.lastSeen).toLocaleString()}`
+                : ""
+            }`,
+          );
+        if (!isSelf) {
+          row.addButton((button) =>
+            button.setButtonText("Forget").onClick(() => {
+              new ConfirmModal(this.app, {
+                title: "Forget this device?",
+                body: `Device ${status.deviceId.slice(0, 8)} is removed from the roster for every device. If it is offline with unsent edits, those edits can be lost on the next clear. It can join again with a new hello when it opens the log.`,
+                confirmText: "Forget device",
+                onConfirm: () => {
+                  this.plugin.forgetProtocolDevice(status.deviceId);
+                  this.display();
+                },
+              }).open();
+            }),
+          );
+        }
+      }
+    }
+
     new Setting(containerEl).setName("Log size").setHeading();
     containerEl.createEl("p", {
       cls: "setting-item-description",
-      text: "Every change appends a line. Compaction replaces that history with one full drawing state per document, so the file stays small without dropping the current scene. It cannot see other devices: if another device still has a drawing open, its unsent history can be replaced by this device's snapshot. Every clear therefore writes and reads back a local backup first, verifies the new log against the live drawings, and rolls back if the rewrite does not verify. Compact when the other clients are idle.",
+      text: "Every change appends a line. Compaction replaces that history with one full drawing state per document, so the file stays small without dropping the current scene. With the multi-device protocol on, a clear first asks every known device to publish its history and acknowledge; a silent device blocks automatic clear, and a manual override records it as skipped. Devices that never opened the log, run an older build or paused the protocol are invisible. Every clear writes and reads back a local backup first, verifies the new log against the live drawings, and rolls back if the rewrite does not verify.",
     });
 
     new Setting(containerEl)
       .setName("Clear log when no drawing is open")
       .setDesc(
-        "Off by default for multi-device use: a clear can replace another device's unsent edits. When enabled, it runs a few seconds after the last Excalidraw pane on this device closes, but only after a drawing has been opened in this session. A verified local backup is written first; a closed or loading view and unconfirmed lines are skipped.",
+        "Off by default. When enabled, it runs a few seconds after the last Excalidraw pane on this device closes, but only after a drawing has been opened in this session. With the multi-device protocol on it also needs an ack from every known device and never overrides a refusal or a rollback warning. A verified local backup is written first; a closed or loading view and unconfirmed lines are skipped.",
       )
       .addToggle((toggle) =>
         toggle
@@ -159,7 +253,7 @@ export class SettingsTab extends PluginSettingTab {
             toggle.setValue(false);
             new ConfirmModal(this.app, {
               title: "Enable automatic log clearing?",
-              body: "This rewrites the shared transport log a few seconds after the last local drawing closes. Another device's unsent edits can be replaced by this device's snapshot. A verified local backup is written before every clear and Settings > Restore from backup can merge it back, but only this device's open panes can be observed. Enable it only when no other device edits this log.",
+              body: "This rewrites the shared transport log a few seconds after the last local drawing closes. With the multi-device protocol on, a clear waits for every known device to acknowledge and a silent device blocks it. A device that never opened the log, runs an older build or paused the protocol is still invisible. A verified local backup is written before every clear and Settings > Restore from backup can merge it back. Enable it only when other clients are idle.",
               confirmText: "Enable auto-clear",
               onConfirm: () => {
                 toggle.setValue(true);
@@ -173,7 +267,7 @@ export class SettingsTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName("Clear transport log now")
       .setDesc(
-        "Runs the same compaction immediately, after writing and verifying a local backup of the current log. The drawing files are not changed; the current scenes stay in the log as full-state lines.",
+        "Runs a clear immediately, after writing and verifying a local backup of the current log. With the multi-device protocol on it first waits for every known device to acknowledge and can refuse; the drawing files are not changed and the current scenes stay in the log as full-state lines.",
       )
       .addButton((button) =>
         button
@@ -222,9 +316,20 @@ export class SettingsTab extends PluginSettingTab {
 
   override hide(): void {
     this.commitLogPath();
+    this.commitPassphrase();
     this.folderSuggest?.close();
     this.folderSuggest = null;
     super.hide();
+  }
+
+  private commitPassphrase(input?: PathInput): void {
+    const draft = this.draftPassphrase;
+    if (draft === null) return;
+    this.draftPassphrase = null;
+    input?.setValue(draft);
+    void this.plugin.setLogPassphrase(draft).catch((error: unknown) => {
+      console.error("Synqra Relay: changing the log passphrase failed", error);
+    });
   }
 
   private commitLogPath(input?: PathInput): void {

@@ -3,7 +3,7 @@
   "name": "Synqra Relay",
   "version": "0.2.0",
   "minAppVersion": "1.8.7",
-  "description": "Sync Excalidraw elements live through Relay shared folders. No extra server. Verified log backups, merge restore and unsent-history repair.",
+  "description": "Sync Excalidraw elements live through Relay shared folders. No extra server. Fenced log clearing, verified backups, merge restore, unsent-history repair and optional log encryption.",
   "author": "Synqra Relay contributors",
-  "isDesktopOnly": false
+  "isDesktopOnly": true
 }

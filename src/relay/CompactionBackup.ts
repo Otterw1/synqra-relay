@@ -141,13 +141,17 @@ export function isUsableLogUpdate(update: Uint8Array): boolean {
  * the union of both logs is the merged state; records are deduplicated by
  * document and payload and checked before anything is written.
  */
-export function mergeLogText(current: string, backup: string): MergedLog {
+export function mergeLogText(
+  current: string,
+  backup: string,
+  key?: Uint8Array | null,
+): MergedLog {
   const existing = new Set(
-    parseLog(current).records.map(
+    parseLog(current, key).records.map(
       (record) => `${record.docId}\u0000${record.key}`,
     ),
   );
-  const parsed = parseLog(backup);
+  const parsed = parseLog(backup, key);
   const lines: string[] = [];
   let skipped = parsed.skipped;
   let usable = 0;
@@ -164,7 +168,7 @@ export function mergeLogText(current: string, backup: string): MergedLog {
     }
     usable += 1;
     existing.add(identity);
-    lines.push(encodeLine(record.docId, record.update));
+    lines.push(encodeLine(record.docId, record.update, key));
   }
 
   if (lines.length === 0) {
@@ -189,6 +193,8 @@ export class CompactionBackups {
   constructor(
     private readonly storage: BackupStorage,
     private readonly limit = BACKUP_LIMIT,
+    /** Current log key, so encrypted backups report their record count. */
+    private readonly keyProvider: () => Uint8Array | null = () => null,
   ) {}
 
   /**
@@ -234,7 +240,7 @@ export class CompactionBackups {
       throw new Error(`backup "${name}" did not read back verbatim`);
     }
 
-    const parsed = parseLog(text);
+    const parsed = parseLog(text, this.keyProvider());
     await this.prune(name, alsoKeep);
     return {
       ...meta,
@@ -267,7 +273,7 @@ export class CompactionBackups {
         unreadable.push(name);
         continue;
       }
-      const parsed = parseLog(text);
+      const parsed = parseLog(text, this.keyProvider());
       entries.push({
         ...meta,
         bytes: text.length,

@@ -1,8 +1,16 @@
-import { Notice, Plugin, TFile, type WorkspaceLeaf } from "obsidian";
+import {
+  apiVersion,
+  normalizePath,
+  Notice,
+  Plugin,
+  TFile,
+  type WorkspaceLeaf,
+} from "obsidian";
 import { ExcalidrawBinding } from "./excalidraw/ExcalidrawBinding";
 import { countExcalidrawViews } from "./excalidraw/ExcalidrawApi";
 import {
   inspectRelay,
+  relayPluginVersion,
   requestTextViewRegistration,
   requestTextViewRemoval,
   resolveRelayApi,
@@ -13,31 +21,73 @@ import {
   type LogClearOutcome,
 } from "./relay/IdleLogClear";
 import {
+  BACKUP_LIMIT,
   backupLogHash,
   backupReasonLabel,
   CompactionBackups,
   parseBackupName,
   type BackupEntry,
 } from "./relay/CompactionBackup";
+import type { StateSummary } from "./relay/CompactionProtocol";
+import { deriveLogKey } from "./relay/LogCrypto";
+import { logSizeStatus, type LogSizeLevel } from "./relay/LogBenchmark";
 import { ensureTransportLog } from "./relay/LogProvisioning";
+import { acknowledgeProposals } from "./relay/FencedPeer";
+import {
+  DEFAULT_SETTLE_MS,
+  acksFor,
+  ackUsable,
+  currentEpoch,
+  deviceStatuses,
+  parseControlEntries,
+  rosterFromEntries,
+  shortDeviceId,
+  type AckEntry,
+  type DeviceStatus,
+  type ProposalEntry,
+} from "./relay/ProtocolControl";
+import { runFencedClear, type FencedProgress } from "./relay/FencedClear";
+import { isControlDoc } from "./relay/RelayLogCodec";
 import {
   RelayLogView,
   RELAY_TRANSPORT_VIEW_TYPE,
 } from "./relay/RelayLogView";
-import { RelayTransport, type RestoreResult } from "./relay/RelayTransport";
+import {
+  RelayTransport,
+  type CompactionOutcome,
+  type RestoreResult,
+} from "./relay/RelayTransport";
+import {
+  checkRelaySetup,
+  setupCheckText,
+  sharedFoldersFromRelayData,
+} from "./relay/RelaySetupCheck";
+import {
+  addJournalEntries,
+  encodeJournalUpdate,
+  FileJournalStorage,
+  parseJournal,
+  removeJournalKeys,
+  serializeJournal,
+  type JournalEntry,
+} from "./relay/UnsentJournal";
 import { AdapterBackupStorage, backupDirectory } from "./relay/VaultBackups";
 import {
   autoClearWasEnabled,
   DEFAULT_SETTINGS,
+  needsAutoClearMigration,
   normalizeSettings,
-  SETTINGS_VERSION,
-  settingsVersionOf,
+  randomId,
   type Settings,
 } from "./settings/Settings";
 import { SettingsTab } from "./settings/SettingsTab";
-import { diagnosticsText } from "./status/Diagnostics";
+import {
+  diagnosticsText,
+  type ProtocolDiagnostic,
+} from "./status/Diagnostics";
 import { statusText, statusTooltip } from "./status/Status";
 import { BackupRestoreModal } from "./ui/BackupRestoreModal";
+import { ConfirmModal } from "./ui/ConfirmModal";
 import { DiagnosticsModal } from "./ui/DiagnosticsModal";
 import { Logger } from "./utils/Logger";
 
@@ -48,6 +98,8 @@ const STATUS_REFRESH_MS = 2000;
  * drawing within this window cancels the clear when the timer fires.
  */
 const IDLE_CLEAR_DELAY_MS = 3000;
+/** How often the peer side checks for new clear proposals and answers them. */
+const PROTOCOL_TICK_MS = 250;
 
 /** Shared restore-notice suffix; a clean backup says nothing extra. */
 function skippedLines(count: number): string {
@@ -74,13 +126,27 @@ export default class SynqraRelayPlugin extends Plugin {
   private autoClearFailureNoticed = false;
   private sawDrawing = false;
   private pathChangeQueue: Promise<unknown> = Promise.resolve();
+  private logKey: Uint8Array | null = null;
+  private readonly sessionId = randomId(8);
+  private readonly helloWritten = new Set<string>();
+  private readonly protocolAnswered = new Set<string>();
+  private readonly protocolFirstSeen = new Map<string, number>();
+  private readonly rollbackNoticed = new Set<string>();
+  private protocolTicking = false;
+  private warnedLogSize: LogSizeLevel = "ok";
+  private lastProgress: FencedProgress | null = null;
+  private progressWallStart: number | null = null;
+  private journalEntries: JournalEntry[] = [];
+  private journalPathKey: string | null = null;
+  private journalSaveTimer: number | null = null;
+  private journalWrite: Promise<void> = Promise.resolve();
+  private journalWarned = false;
 
   override async onload(): Promise<void> {
     this.logger = new Logger();
     const raw: unknown = await this.loadData();
-    const storedVersion = settingsVersionOf(raw);
     this.settings = normalizeSettings(raw);
-    if (storedVersion !== null && storedVersion < SETTINGS_VERSION) {
+    if (needsAutoClearMigration(raw)) {
       // The old default enabled a background rewrite that can replace another
       // device's unsent edits. Disable it once instead of inheriting it, and
       // persist the new version so the next choice is the user's.
@@ -97,7 +163,42 @@ export default class SynqraRelayPlugin extends Plugin {
         );
       }
     }
+    if (this.settings.deviceId.length === 0) {
+      this.settings.deviceId = randomId(12);
+      try {
+        await this.saveData(this.settings);
+      } catch (error) {
+        this.logger.error("saving the device id failed", error);
+      }
+    }
     this.transport = new RelayTransport();
+    this.applyLogKey();
+    this.transport.onLoaded = () => {
+      void this.loadJournalForCurrentLog();
+      this.protocolTick();
+    };
+    this.transport.onProtocolChange = () => {
+      this.protocolTick();
+    };
+    this.transport.onLocalQueued = (docId, key, update) => {
+      this.journalEntries = addJournalEntries(this.journalEntries, [
+        { docId, key, update: encodeJournalUpdate(update) },
+      ]);
+      this.scheduleJournalSave();
+    };
+    this.transport.onRecordConfirmed = (keys) => {
+      const before = this.journalEntries.length;
+      this.journalEntries = removeJournalKeys(
+        this.journalEntries,
+        new Set(keys),
+      );
+      if (this.journalEntries.length !== before) this.scheduleJournalSave();
+    };
+    this.transport.onCompacted = () => {
+      if (this.journalEntries.length === 0) return;
+      this.journalEntries = [];
+      this.scheduleJournalSave();
+    };
     this.transport.onRepairStuck = (docId, reason) => {
       this.logger.warn(
         `publishing unsent history for "${docId}" stopped (${reason})`,
@@ -114,6 +215,8 @@ export default class SynqraRelayPlugin extends Plugin {
         this.app.vault.adapter,
         backupDirectory(this.app.vault.configDir),
       ),
+      BACKUP_LIMIT,
+      () => this.logKey,
     );
     this.idleClear = new IdleLogClear({
       delayMs: IDLE_CLEAR_DELAY_MS,
@@ -168,6 +271,13 @@ export default class SynqraRelayPlugin extends Plugin {
         void this.restoreTransportLog();
       },
     });
+    this.addCommand({
+      id: "check-setup",
+      name: "Check setup",
+      callback: () => {
+        void this.showSetupCheck();
+      },
+    });
 
     this.registerEvent(
       this.app.workspace.on("system3-relay:api-ready", () => {
@@ -195,6 +305,9 @@ export default class SynqraRelayPlugin extends Plugin {
     this.registerInterval(
       window.setInterval(() => this.updateStatus(), STATUS_REFRESH_MS),
     );
+    this.registerInterval(
+      window.setInterval(() => this.protocolTick(), PROTOCOL_TICK_MS),
+    );
 
     this.app.workspace.onLayoutReady(() => {
       void this.start().catch((error: unknown) => {
@@ -206,6 +319,7 @@ export default class SynqraRelayPlugin extends Plugin {
 
   override onunload(): void {
     this.cancelIdleClear();
+    void this.flushJournal();
     this.binding?.destroy();
     this.binding = null;
 
@@ -266,10 +380,7 @@ export default class SynqraRelayPlugin extends Plugin {
       if (manual) this.noticeMaintenanceBusy();
       return "busy";
     }
-    if (
-      !manual &&
-      (!this.settings.clearLogWhenIdle || !this.sawDrawing)
-    ) {
+    if (!manual && (!this.settings.clearLogWhenIdle || !this.sawDrawing)) {
       return "unchanged";
     }
 
@@ -293,6 +404,19 @@ export default class SynqraRelayPlugin extends Plugin {
 
     this.clearingLog = true;
     try {
+      if (this.settings.multiDeviceProtocol) {
+        return await this.fencedClear(manual);
+      }
+      if (!manual) {
+        this.reportAutoClearFailure(
+          "The multi-device clear protocol is paused; automatic clearing cannot run.",
+        );
+        return "failed";
+      }
+      new Notice(
+        "Synqra Relay: the multi-device clear protocol is paused; this device cannot check other devices before clearing.",
+        8000,
+      );
       const outcome = await this.transport.compact({
         beforeReplace: async (original) => {
           await this.backups.create(
@@ -302,76 +426,7 @@ export default class SynqraRelayPlugin extends Plugin {
           );
         },
       });
-      switch (outcome) {
-        case "compacted":
-          if (manual) {
-            new Notice(
-              "Synqra Relay: transport log compacted; the previous log is backed up locally. Drawing files are unchanged.",
-            );
-          }
-          this.updateStatus();
-          return "cleared";
-        case "already-compact":
-          if (manual) {
-            new Notice("Synqra Relay: the transport log is already compact.");
-          }
-          return "unchanged";
-        case "busy":
-          if (manual) {
-            new Notice(
-              "Synqra Relay: the log is still settling. Try again in a moment.",
-            );
-          }
-          return "busy";
-        case "unavailable":
-          if (manual) {
-            new Notice(
-              "Synqra Relay: open or reopen the transport view before clearing the log.",
-            );
-          }
-          return "unavailable";
-        case "backup-failed":
-          if (manual) {
-            new Notice(
-              "Synqra Relay: could not write and verify a local backup, so the log was not changed.",
-            );
-          } else {
-            this.reportAutoClearFailure(
-              "The pre-clear backup could not be verified, so the log was not changed.",
-            );
-          }
-          return "failed";
-        case "verification-failed":
-          if (manual) {
-            new Notice(
-              "Synqra Relay: the compacted log did not verify, so the log was not changed.",
-            );
-          } else {
-            this.reportAutoClearFailure(
-              "The compacted log did not verify, so the log was not changed.",
-            );
-          }
-          return "failed";
-        case "rolled-back":
-          if (manual) {
-            new Notice(
-              "Synqra Relay: the compacted log did not verify; the previous log was restored.",
-            );
-          } else {
-            this.reportAutoClearFailure(
-              "The compacted log did not verify; the previous log was restored.",
-            );
-          }
-          return "failed";
-        case "rollback-failed":
-          new Notice(
-            "Synqra Relay: clearing failed and the automatic rollback could not be verified. Use Restore from backup in settings.",
-            15000,
-          );
-          this.logger.error("compaction rollback could not be verified");
-          return "failed";
-      }
-      return "failed";
+      return this.handleCompactionOutcome(outcome, manual);
     } catch (error) {
       this.logger.error("compacting the transport log failed", error);
       if (manual) {
@@ -382,6 +437,259 @@ export default class SynqraRelayPlugin extends Plugin {
       return "failed";
     } finally {
       this.clearingLog = false;
+      this.lastProgress = null;
+      this.progressWallStart = null;
+    }
+  }
+
+  /** The fenced clear: protocol negotiation, then the verified snapshot. */
+  private async fencedClear(manual: boolean): Promise<LogClearOutcome> {
+    const logPath = this.settings.transportLogPath;
+    const hash = backupLogHash(logPath);
+    const memory = this.settings.protocolMemory[hash];
+    const entries = parseControlEntries(this.transport.controlEntries()).entries;
+    const textEpoch = currentEpoch(entries).epoch;
+    if (memory !== undefined && textEpoch < memory.epoch) {
+      if (!manual) {
+        this.reportAutoClearFailure(
+          `The transport log is older than this device remembers (epoch ${textEpoch} < ${memory.epoch}). Automatic clearing is blocked.`,
+        );
+        return "failed";
+      }
+      const confirmed = await this.confirm(
+        "Clear an older transport log?",
+        `The log's epoch is lower than this device has seen before (${textEpoch} < ${memory.epoch}). It may be a stale copy, so another device's history could be replaced. Clear anyway?`,
+        "Clear anyway",
+      );
+      if (!confirmed) return "unchanged";
+    }
+
+    const result = await runFencedClear(this.transport, {
+      deviceId: this.settings.deviceId,
+      sessionId: this.sessionId,
+      manual,
+      rememberedEpoch: memory?.epoch ?? 0,
+      leaseMs: this.settings.clearLeaseMs,
+      graceMs: this.settings.ackGraceMs,
+      freezeMs: this.settings.clearFreezeMs,
+      settleMs: DEFAULT_SETTLE_MS,
+      beforeReplace: async (original) => {
+        await this.backups.create(original, logPath, "compact");
+      },
+      confirmOverride: async (ignored, detail) => {
+        if (!manual) return false;
+        return await this.confirm(
+          "Clear without every device?",
+          `These devices have not acknowledged the clear: ${ignored
+            .map(shortDeviceId)
+            .join(", ")}. ${detail} Their unsent edits or deletions can be lost. Clear anyway and record them as skipped?`,
+          "Clear anyway",
+        );
+      },
+      onProgress: (progress) => {
+        if (progress.phase === "collecting" && this.progressWallStart === null) {
+          this.progressWallStart = Date.now();
+        }
+        this.lastProgress = progress;
+        this.updateStatus();
+      },
+    });
+    this.lastProgress = null;
+    this.progressWallStart = null;
+
+    switch (result.outcome) {
+      case "compacted": {
+        const roster = rosterFromEntries(
+          parseControlEntries(this.transport.controlEntries()).entries,
+        ).devices;
+        this.settings.protocolMemory[hash] = {
+          epoch: result.epoch ?? textEpoch + 1,
+          devices: roster,
+        };
+        try {
+          await this.saveSettings();
+        } catch (error) {
+          this.logger.warn("saving epoch memory failed", error);
+        }
+        if (manual) {
+          new Notice(
+            `Synqra Relay: transport log compacted and fenced at epoch ${result.epoch ?? textEpoch + 1}; the previous log is backed up locally. Drawing files are unchanged.`,
+            8000,
+          );
+        }
+        this.updateStatus();
+        return "cleared";
+      }
+      case "already-compact":
+        if (manual) {
+          new Notice("Synqra Relay: the transport log is already compact.");
+        }
+        return "unchanged";
+      case "refused-unsent":
+        if (manual) {
+          new Notice(
+            "Synqra Relay: some drawings still hold history this device could not publish; the log was not changed. Check the transport view and try again.",
+            10000,
+          );
+        } else {
+          this.reportAutoClearFailure(
+            "A drawing still holds history this device could not publish, so the log was not changed.",
+          );
+        }
+        return "failed";
+      case "refused-unresolved":
+        if (manual) {
+          new Notice(
+            "Synqra Relay: a drawing is waiting for an update that has not arrived; the log was not changed.",
+            10000,
+          );
+        } else {
+          this.reportAutoClearFailure(
+            "A drawing is waiting for a missing update, so the log was not changed.",
+          );
+        }
+        return "failed";
+      case "refused-unacked": {
+        const names =
+          (result.refusedDevices ?? []).map(shortDeviceId).join(", ") ||
+          "another device";
+        if (manual) {
+          new Notice(
+            `Synqra Relay: the log was not cleared because ${names} did not acknowledge. ${result.detail ?? ""}`.trim(),
+            12000,
+          );
+        } else {
+          this.reportAutoClearFailure(
+            `Automatic clear needs acknowledgement from every known device; ${names} did not answer (${result.detail ?? "no ack"}).`,
+          );
+        }
+        return "failed";
+      }
+      case "refused-audit":
+        if (manual) {
+          new Notice(
+            `Synqra Relay: the log was not cleared because this device does not hold an earlier base. ${result.detail ?? ""} Use Restore from backup in settings.`,
+            15000,
+          );
+        } else {
+          this.reportAutoClearFailure(
+            "This device does not hold an earlier base the clear would delete, so automatic clear is blocked.",
+          );
+        }
+        return "failed";
+      case "refused-locked":
+        if (manual) {
+          new Notice(
+            "Synqra Relay: the log has encrypted lines this passphrase cannot read, so it was not cleared. Set the same passphrase on every device or restore a backup.",
+            12000,
+          );
+        } else {
+          this.reportAutoClearFailure(
+            "Encrypted log lines cannot be read with this passphrase, so automatic clear is blocked.",
+          );
+        }
+        return "failed";
+      case "refused-roster-full":
+        if (manual) {
+          new Notice(
+            "Synqra Relay: too many devices (more than 16) are listed in this log. Forget old devices in settings before clearing.",
+            12000,
+          );
+        } else {
+          this.reportAutoClearFailure(
+            "The device roster is full (more than 16 devices), so automatic clear is blocked.",
+          );
+        }
+        return "failed";
+      default:
+        return this.handleCompactionOutcome(result.outcome, manual);
+    }
+  }
+
+  private handleCompactionOutcome(
+    outcome: CompactionOutcome,
+    manual: boolean,
+  ): LogClearOutcome {
+    switch (outcome) {
+      case "compacted":
+        if (manual) {
+          new Notice(
+            "Synqra Relay: transport log compacted; the previous log is backed up locally. Drawing files are unchanged.",
+          );
+        }
+        this.updateStatus();
+        return "cleared";
+      case "already-compact":
+        if (manual) {
+          new Notice("Synqra Relay: the transport log is already compact.");
+        }
+        return "unchanged";
+      case "busy":
+        if (manual) {
+          new Notice(
+            "Synqra Relay: the log is still settling. Try again in a moment.",
+          );
+        }
+        return "busy";
+      case "unavailable":
+        if (manual) {
+          new Notice(
+            "Synqra Relay: open or reopen the transport view before clearing the log.",
+          );
+        }
+        return "unavailable";
+      case "locked":
+        if (manual) {
+          new Notice(
+            "Synqra Relay: the log has encrypted lines this passphrase cannot read, so it was not cleared. Set the same passphrase or restore a backup.",
+            12000,
+          );
+        } else {
+          this.reportAutoClearFailure(
+            "Encrypted log lines cannot be read with this passphrase, so the log was not cleared.",
+          );
+        }
+        return "failed";
+      case "backup-failed":
+        if (manual) {
+          new Notice(
+            "Synqra Relay: could not write and verify a local backup, so the log was not changed.",
+          );
+        } else {
+          this.reportAutoClearFailure(
+            "The pre-clear backup could not be verified, so the log was not changed.",
+          );
+        }
+        return "failed";
+      case "verification-failed":
+        if (manual) {
+          new Notice(
+            "Synqra Relay: the compacted log did not verify, so the log was not changed.",
+          );
+        } else {
+          this.reportAutoClearFailure(
+            "The compacted log did not verify, so the log was not changed.",
+          );
+        }
+        return "failed";
+      case "rolled-back":
+        if (manual) {
+          new Notice(
+            "Synqra Relay: the compacted log did not verify; the previous log was restored.",
+          );
+        } else {
+          this.reportAutoClearFailure(
+            "The compacted log did not verify; the previous log was restored.",
+          );
+        }
+        return "failed";
+      case "rollback-failed":
+        new Notice(
+          "Synqra Relay: clearing failed and the automatic rollback could not be verified. Use Restore from backup in settings.",
+          15000,
+        );
+        this.logger.error("compaction rollback could not be verified");
+        return "failed";
     }
   }
 
@@ -559,6 +867,8 @@ export default class SynqraRelayPlugin extends Plugin {
   ): Promise<boolean> {
     this.binding?.destroy();
     this.binding = null;
+    // Persist updates queued for the old log before its documents are reset.
+    await this.flushJournal();
     this.transport.reset();
     try {
       await leaf.setViewState({
@@ -694,6 +1004,14 @@ export default class SynqraRelayPlugin extends Plugin {
       backupUnreadable,
       backupLatest,
       backupFolder: backupDirectory(this.app.vault.configDir),
+      relayVersion: relayPluginVersion(this.app),
+      obsidianVersion: apiVersion,
+      logBytes: stats.bytes ?? 0,
+      logLevel: logSizeStatus(stats.lines, stats.bytes ?? 0).level,
+      encryptionEnabled: this.settings.logPassphrase.length > 0,
+      lockedLines: stats.locked ?? 0,
+      documents: stats.loaded ? this.transport.documentReports() : undefined,
+      protocol: this.protocolDiagnostic(),
     });
     new DiagnosticsModal(this.app, text).open();
   }
@@ -826,6 +1144,12 @@ export default class SynqraRelayPlugin extends Plugin {
           8000,
         );
         return;
+      case "locked":
+        new Notice(
+          "Synqra Relay: the log has encrypted lines this passphrase cannot read, so it was not restored. Set the same passphrase or restore a backup.",
+          10000,
+        );
+        return;
       case "busy":
         new Notice(
           "Synqra Relay: the log is still settling. Try the restore again in a moment.",
@@ -936,13 +1260,332 @@ export default class SynqraRelayPlugin extends Plugin {
     });
   }
 
+  private applyLogKey(): void {
+    const passphrase = this.settings.logPassphrase;
+    if (passphrase.length === 0) {
+      this.logKey = null;
+      this.transport.setLogKey(null);
+      return;
+    }
+    try {
+      this.logKey = deriveLogKey(passphrase);
+      this.transport.setLogKey(this.logKey);
+    } catch (error) {
+      this.logKey = null;
+      this.transport.setLogKey(null);
+      this.logger.warn("deriving the log key failed", error);
+    }
+  }
+
+  /** Save a new passphrase and use it for log lines written from now on. */
+  async setLogPassphrase(value: string): Promise<void> {
+    if (value === this.settings.logPassphrase) return;
+    this.settings.logPassphrase = value;
+    await this.saveSettings();
+    this.applyLogKey();
+    new Notice(
+      value.length > 0
+        ? "Synqra Relay: log encryption is on for new lines. Use the same passphrase on every device. Clear the log to rewrite older lines with it."
+        : "Synqra Relay: log encryption is off for new lines. Existing encrypted lines still need their passphrase to be read.",
+      10000,
+    );
+    this.updateStatus();
+  }
+
+  /**
+   * Peer side of the protocol, run every 250 ms and after each log ingest:
+   * announce this session, answer proposals, remember epochs and warn once
+   * when the log grows large.
+   */
+  private protocolTick(): void {
+    if (this.protocolTicking) return;
+    if (!this.settings.multiDeviceProtocol) return;
+    const stats = this.transport.stats();
+    if (!stats.loaded) return;
+    this.protocolTicking = true;
+    try {
+      const logPath = this.settings.transportLogPath;
+      const hash = backupLogHash(logPath);
+      const parsed = parseControlEntries(this.transport.controlEntries());
+      const info = currentEpoch(parsed.entries);
+      const roster = rosterFromEntries(parsed.entries).devices;
+      const memory = this.settings.protocolMemory[hash];
+      if (!memory || info.epoch > memory.epoch) {
+        this.settings.protocolMemory[hash] = {
+          epoch: info.epoch,
+          devices: roster,
+        };
+        void this.saveSettings().catch((error: unknown) => {
+          this.logger.warn("saving epoch memory failed", error);
+        });
+      }
+      if (
+        memory !== undefined &&
+        info.epoch < memory.epoch &&
+        !this.rollbackNoticed.has(hash)
+      ) {
+        this.rollbackNoticed.add(hash);
+        new Notice(
+          `Synqra Relay: the transport log is older than this device remembers (epoch ${info.epoch} < ${memory.epoch}). Automatic clearing is blocked; restore a backup or confirm a manual clear.`,
+          12000,
+        );
+      }
+      if (!this.helloWritten.has(logPath)) {
+        this.helloWritten.add(logPath);
+        this.transport.appendControl({
+          k: "h",
+          v: 2,
+          d: this.settings.deviceId,
+          s: this.sessionId,
+          t: Date.now(),
+        });
+      }
+      const result = acknowledgeProposals(
+        this.transport,
+        {
+          deviceId: this.settings.deviceId,
+          sessionId: this.sessionId,
+          freezeMs: this.settings.clearFreezeMs,
+          ackGraceMs: this.settings.ackGraceMs,
+        },
+        this.protocolAnswered,
+        this.protocolFirstSeen,
+      );
+      if (result.acked.length > 0 || result.refused.length > 0) {
+        this.updateStatus();
+      }
+    } catch (error) {
+      this.logger.warn("multi-device protocol tick failed", error);
+    } finally {
+      this.protocolTicking = false;
+    }
+  }
+
+  private protocolDiagnostic(): ProtocolDiagnostic {
+    const parsed = parseControlEntries(this.transport.controlEntries());
+    const info = currentEpoch(parsed.entries);
+    const roster = rosterFromEntries(parsed.entries).devices;
+    const memory =
+      this.settings.protocolMemory[backupLogHash(this.settings.transportLogPath)];
+    let acknowledged = 0;
+    let expected = 0;
+    const proposals = parsed.entries.filter(
+      (entry): entry is ProposalEntry => entry.k === "p",
+    );
+    const last = proposals[proposals.length - 1];
+    if (last) {
+      const others = roster.filter((id) => id !== last.d);
+      expected = others.length;
+      const latest = new Map<string, AckEntry>();
+      for (const ack of acksFor(parsed.entries, last.e, last.n)) {
+        if (ack.d !== last.d) latest.set(ack.d, ack);
+      }
+      const summaries = new Map<string, StateSummary>();
+      if (this.transport.stats().loaded) {
+        for (const state of this.transport.documentStates()) {
+          if (!isControlDoc(state.docId)) {
+            summaries.set(state.docId, state.summary);
+          }
+        }
+      }
+      acknowledged = others.filter((id) => {
+        const ack = latest.get(id);
+        return ack !== undefined && ackUsable(summaries, ack);
+      }).length;
+    }
+    let clearing: string | null = null;
+    const progress = this.lastProgress;
+    if (progress && progress.phase !== "idle" && progress.phase !== "done") {
+      if (progress.phase === "collecting") {
+        const wall =
+          this.progressWallStart !== null
+            ? new Date(this.progressWallStart).toLocaleTimeString()
+            : "now";
+        clearing = `proposed at ${wall}, ${progress.acknowledged} of ${progress.expected} acknowledged`;
+      } else if (progress.phase === "clearing") {
+        clearing = "clearing (writing the snapshot)";
+      } else {
+        clearing = "settling";
+      }
+    }
+    return {
+      enabled: this.settings.multiDeviceProtocol,
+      epoch: info.epoch,
+      parentEpoch: info.parent,
+      seenEpoch: Math.max(info.epoch, memory?.epoch ?? 0),
+      roster,
+      selfId: this.settings.deviceId.length > 0 ? this.settings.deviceId : null,
+      acknowledged,
+      expected,
+      clearing,
+      ignored: parsed.ignored,
+      rollback: memory !== undefined && info.epoch < memory.epoch,
+    };
+  }
+
+  /** Devices known to the log, for the settings panel. */
+  protocolDeviceStatuses(): DeviceStatus[] {
+    const entries = parseControlEntries(this.transport.controlEntries()).entries;
+    return deviceStatuses(entries);
+  }
+
+  /** Append a retire entry for a device the user wants to forget. */
+  forgetProtocolDevice(deviceId: string): void {
+    const stats = this.transport.stats();
+    if (!stats.sinkOpen || !stats.loaded) {
+      new Notice(
+        "Synqra Relay: open the transport view before changing the device list.",
+      );
+      return;
+    }
+    const entries = parseControlEntries(this.transport.controlEntries()).entries;
+    const info = currentEpoch(entries);
+    this.transport.appendControl({
+      k: "r",
+      v: 2,
+      e: info.epoch,
+      d: this.settings.deviceId,
+      x: deviceId,
+      t: Date.now(),
+    });
+    this.updateStatus();
+    new Notice(
+      `Synqra Relay: forgot device ${shortDeviceId(deviceId)}. It can join again with a new hello.`,
+    );
+  }
+
+  /** Show the setup check: Relay, log, view and shared-folder hints. */
+  async showSetupCheck(): Promise<void> {
+    const relay = inspectRelay(this.app);
+    let sharedFolders: string[] | null = null;
+    try {
+      const adapter = this.app.vault.adapter;
+      const relayDataPath = normalizePath(
+        `${this.app.vault.configDir}/plugins/system3-relay/data.json`,
+      );
+      if (await adapter.exists(relayDataPath)) {
+        const raw: unknown = JSON.parse(await adapter.read(relayDataPath));
+        sharedFolders = sharedFoldersFromRelayData(raw);
+      }
+    } catch (error) {
+      this.logger.warn("reading Relay folder settings failed", error);
+    }
+    let logExists = false;
+    try {
+      const file = this.app.vault.getAbstractFileByPath(
+        normalizePath(this.settings.transportLogPath),
+      );
+      logExists = file instanceof TFile;
+    } catch {
+      logExists = false;
+    }
+    const stats = this.transport.stats();
+    const items = checkRelaySetup({
+      relayAvailable: relay.available,
+      relayVersion: relayPluginVersion(this.app),
+      relayReason: relay.reason,
+      currentUser: relay.currentUser?.name ?? null,
+      logPath: this.settings.transportLogPath,
+      logExists,
+      viewOpen: stats.sinkOpen,
+      logLoaded: stats.loaded,
+      sharedFolders,
+    });
+    new DiagnosticsModal(this.app, setupCheckText(items)).open();
+  }
+
+  private confirm(
+    title: string,
+    body: string,
+    confirmText: string,
+  ): Promise<boolean> {
+    return new Promise((resolve) => {
+      new ConfirmModal(this.app, {
+        title,
+        body,
+        confirmText,
+        onConfirm: () => resolve(true),
+        onCancel: () => resolve(false),
+      }).open();
+    });
+  }
+
+  private journalFor(logPath: string): FileJournalStorage {
+    const path = normalizePath(
+      `${this.app.vault.configDir}/plugins/synqra-relay/unsent/${backupLogHash(logPath)}.json`,
+    );
+    return new FileJournalStorage(this.app.vault.adapter, path);
+  }
+
+  private scheduleJournalSave(): void {
+    if (this.journalSaveTimer !== null) return;
+    this.journalSaveTimer = window.setTimeout(() => {
+      this.journalSaveTimer = null;
+      void this.flushJournal();
+    }, 200);
+  }
+
+  private flushJournal(): Promise<void> {
+    if (this.journalSaveTimer !== null) {
+      window.clearTimeout(this.journalSaveTimer);
+      this.journalSaveTimer = null;
+    }
+    const path = this.journalPathKey ?? this.settings.transportLogPath;
+    const storage = this.journalFor(path);
+    const empty = this.journalEntries.length === 0;
+    const text = serializeJournal(this.journalEntries);
+    this.journalWrite = this.journalWrite
+      .then(async () => {
+        if (empty) await storage.remove();
+        else await storage.write(text);
+      })
+      .catch((error: unknown) => {
+        if (this.journalWarned) return;
+        this.journalWarned = true;
+        this.logger.warn("saving the unsent update journal failed", error);
+      });
+    return this.journalWrite;
+  }
+
+  /** Restore queued updates from the local journal after the log loaded. */
+  private async loadJournalForCurrentLog(): Promise<void> {
+    const logPath = this.settings.transportLogPath;
+    if (this.journalPathKey !== logPath) {
+      await this.flushJournal();
+      this.journalPathKey = logPath;
+      this.journalEntries = [];
+    }
+    let text: string | null = null;
+    try {
+      text = await this.journalFor(logPath).read();
+    } catch {
+      text = null;
+    }
+    const onDisk = text ? parseJournal(text) : [];
+    const remaining = onDisk.filter(
+      (entry) => !this.transport.hasSeenKey(entry.key),
+    );
+    this.journalEntries = addJournalEntries(this.journalEntries, remaining);
+    if (remaining.length > 0) this.transport.restoreQueuedUpdates(remaining);
+    if (remaining.length !== onDisk.length) this.scheduleJournalSave();
+  }
+
   private updateStatus(): void {
     if (countExcalidrawViews(this.app) > 0) this.sawDrawing = true;
+    const stats = this.transport.stats();
+    if (stats.loaded) {
+      const size = logSizeStatus(stats.lines, stats.bytes ?? 0);
+      if (size.level !== this.warnedLogSize) {
+        this.warnedLogSize = size.level;
+        if (size.message) new Notice(size.message, 10000);
+      }
+    } else if (this.warnedLogSize !== "ok") {
+      this.warnedLogSize = "ok";
+    }
     const statusBar = this.statusBar;
     if (!statusBar) return;
 
     const relay = inspectRelay(this.app);
-    const stats = this.transport.stats();
     const input = {
       relayAvailable: relay.available,
       registrationRequested: this.relayRegistrationRequested,

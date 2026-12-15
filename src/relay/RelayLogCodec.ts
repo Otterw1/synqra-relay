@@ -23,14 +23,15 @@ export interface LogRecord {
 export const LOG_HEADER =
   "<!-- synqra-relay transport v1 - do not edit; Yjs updates follow -->";
 
+import { decryptLogPayload, encryptLogPayload } from "./LogCrypto";
+
 /**
  * Reserved document id for the compaction protocol's own state.
  *
  * A NUL byte cannot occur in an Obsidian vault path, so this document can
  * never collide with a drawing. It travels as an ordinary record, which keeps
  * the line grammar unchanged and lets old clients snapshot it without knowing
- * what it means. Nothing reads or writes this document yet: it is reserved for
- * the protocol's later phases.
+ * what it means. The fenced clear protocol reads and writes this document.
  */
 export const CONTROL_DOC_ID = "\u0000synqra-relay/control";
 
@@ -38,7 +39,7 @@ export function isControlDoc(docId: string): boolean {
   return docId === CONTROL_DOC_ID;
 }
 
-const LINE_RE = /^<!--synqra-relay:([A-Za-z0-9_-]+):u:([A-Za-z0-9+/=]+)-->$/;
+const LINE_RE = /^<!--synqra-relay:([A-Za-z0-9_-]+):([ue]):([A-Za-z0-9+/=]+)-->$/;
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -90,7 +91,20 @@ export function encodeUpdate(update: Uint8Array): string {
   return bytesToBase64(update);
 }
 
-export function encodeLine(docId: string, update: Uint8Array): string {
+/**
+ * Encode one record. With a key the update is encrypted and the line kind is
+ * `e`; without one it stays the original plaintext `u` line, so old clients
+ * and unencrypted logs keep working.
+ */
+export function encodeLine(
+  docId: string,
+  update: Uint8Array,
+  key?: Uint8Array | null,
+): string {
+  if (key) {
+    const sealed = bytesToBase64(encryptLogPayload(update, key));
+    return `<!--synqra-relay:${encodeDocId(docId)}:e:${sealed}-->`;
+  }
   return `<!--synqra-relay:${encodeDocId(docId)}:u:${encodeUpdate(update)}-->`;
 }
 
@@ -98,11 +112,23 @@ export interface ParsedLog {
   records: LogRecord[];
   /** Non-empty lines that are neither the header nor a valid record. */
   skipped: number;
+  /** Encrypted lines that no available key could decrypt. */
+  locked?: number;
 }
 
-export function parseLog(text: string): ParsedLog {
+/**
+ * Parse a log. Records get their plaintext base64 update as `key`, whether
+ * the line was plaintext or encrypted, so deduplication is stable across
+ * re-encryption. Encrypted lines without the matching key are counted in
+ * `locked` and skipped, never treated as corrupt records.
+ */
+export function parseLog(
+  text: string,
+  key?: Uint8Array | null,
+): ParsedLog {
   const records: LogRecord[] = [];
   let skipped = 0;
+  let locked = 0;
 
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -115,17 +141,30 @@ export function parseLog(text: string): ParsedLog {
     }
 
     const docId = decodeDocId(match[1] ?? "");
-    const payload = match[2] ?? "";
-    const update = base64ToBytes(payload);
-    if (!docId || !update || update.length === 0) {
+    const kind = match[2];
+    const payload = match[3] ?? "";
+    const bytes = base64ToBytes(payload);
+    if (!docId || !bytes || bytes.length === 0) {
       skipped += 1;
       continue;
     }
 
-    records.push({ docId, update, key: payload });
+    if (kind === "e") {
+      const update = key ? decryptLogPayload(bytes, key) : null;
+      if (!update || update.length === 0) {
+        locked += 1;
+        continue;
+      }
+      records.push({ docId, update, key: encodeUpdate(update) });
+      continue;
+    }
+
+    records.push({ docId, update: bytes, key: payload });
   }
 
-  return { records, skipped };
+  const parsed: ParsedLog = { records, skipped };
+  if (locked > 0) parsed.locked = locked;
+  return parsed;
 }
 
 /**

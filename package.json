@@ -6,10 +6,11 @@
   "type": "module",
   "license": "MIT",
   "scripts": {
-    "dev": "esbuild src/main.ts --bundle --external:obsidian --format=cjs --target=es2022 --sourcemap --outfile=main.js --watch",
-    "build": "tsc --noEmit && esbuild src/main.ts --bundle --external:obsidian --format=cjs --target=es2022 --minify --outfile=main.js",
+    "dev": "esbuild src/main.ts --bundle --external:obsidian --external:node:crypto --format=cjs --target=es2022 --sourcemap --outfile=main.js --watch",
+    "build": "tsc --noEmit && esbuild src/main.ts --bundle --external:obsidian --external:node:crypto --format=cjs --target=es2022 --minify --outfile=main.js",
     "typecheck": "tsc --noEmit",
-    "test": "bun test"
+    "test": "bun test",
+    "bench": "bun scripts/bench-log.ts"
   },
   "devDependencies": {
     "@types/bun": "^1.2.0",

@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import {
+  AUTO_CLEAR_SAFE_VERSION,
   autoClearWasEnabled,
   DEFAULT_SETTINGS,
+  needsAutoClearMigration,
   normalizeLogPath,
+  normalizeProtocolMemory,
   normalizeSettings,
+  randomId,
   SETTINGS_VERSION,
   settingsVersionOf,
 } from "../src/settings/Settings";
@@ -56,6 +60,13 @@ describe("normalizeSettings", () => {
       showStatusBar: false,
       clearLogWhenIdle: false,
       settingsVersion: SETTINGS_VERSION,
+      multiDeviceProtocol: true,
+      clearLeaseMs: 15000,
+      clearFreezeMs: 30000,
+      ackGraceMs: 10000,
+      logPassphrase: "",
+      deviceId: "",
+      protocolMemory: {},
     });
   });
 
@@ -93,5 +104,61 @@ describe("normalizeSettings", () => {
     expect(autoClearWasEnabled(null)).toBe(false);
     expect(autoClearWasEnabled({ clearLogWhenIdle: false })).toBe(false);
     expect(autoClearWasEnabled({ clearLogWhenIdle: true })).toBe(true);
+  });
+
+  test("only a pre-opt-in configuration needs the auto-clear migration", () => {
+    expect(needsAutoClearMigration(null)).toBe(false);
+    expect(needsAutoClearMigration({})).toBe(true);
+    expect(needsAutoClearMigration({ settingsVersion: 1 })).toBe(true);
+    expect(
+      needsAutoClearMigration({ settingsVersion: AUTO_CLEAR_SAFE_VERSION }),
+    ).toBe(false);
+    expect(
+      normalizeSettings({
+        settingsVersion: AUTO_CLEAR_SAFE_VERSION,
+        clearLogWhenIdle: true,
+      }).clearLogWhenIdle,
+    ).toBe(true);
+  });
+
+  test("keeps protocol settings and clamps durations", () => {
+    const settings = normalizeSettings({
+      settingsVersion: SETTINGS_VERSION,
+      multiDeviceProtocol: false,
+      clearLeaseMs: 10,
+      clearFreezeMs: 9999999,
+      ackGraceMs: "soon",
+      logPassphrase: "secret words",
+      deviceId: "abcdefghijkl",
+    });
+    expect(settings.multiDeviceProtocol).toBe(false);
+    expect(settings.clearLeaseMs).toBe(500);
+    expect(settings.clearFreezeMs).toBe(600000);
+    expect(settings.ackGraceMs).toBe(DEFAULT_SETTINGS.ackGraceMs);
+    expect(settings.logPassphrase).toBe("secret words");
+    expect(settings.deviceId).toBe("abcdefghijkl");
+  });
+
+  test("drops malformed epoch memory entries", () => {
+    expect(
+      normalizeProtocolMemory({
+        good: { epoch: 4, devices: ["a", "b", 7] },
+        badEpoch: { epoch: -1, devices: "x" },
+        notObject: 3,
+      }),
+    ).toEqual({
+      good: { epoch: 4, devices: ["a", "b"] },
+      badEpoch: { epoch: 0, devices: [] },
+    });
+    expect(normalizeProtocolMemory("nope")).toEqual({});
+  });
+});
+
+describe("randomId", () => {
+  test("returns a URL-safe id of the requested length", () => {
+    const id = randomId(12);
+    expect(id).toHaveLength(12);
+    expect(/^[A-Za-z0-9_-]+$/.test(id)).toBe(true);
+    expect(randomId(8)).toHaveLength(8);
   });
 });

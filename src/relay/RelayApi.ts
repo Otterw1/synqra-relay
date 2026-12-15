@@ -88,6 +88,17 @@ export function inspectRelay(app: App): RelaySnapshot {
   return inspectRelayApi(resolveRelayApi(app));
 }
 
+/** Version string from Relay's manifest, when the plugin is installed. */
+export function relayPluginVersion(app: App): string | null {
+  const registry = pluginRegistry(app);
+  const relay = registry?.["system3-relay"];
+  if (!relay || typeof relay !== "object") return null;
+  const manifest = (relay as { manifest?: unknown }).manifest;
+  if (!manifest || typeof manifest !== "object") return null;
+  const version = (manifest as { version?: unknown }).version;
+  return typeof version === "string" && version.length > 0 ? version : null;
+}
+
 /**
  * Ask Relay to treat the transport view as a live text view. Relay confirms
  * only that the registration call was accepted, never that a view attached.

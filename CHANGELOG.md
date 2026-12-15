@@ -3,6 +3,80 @@
 Notable changes to Synqra Relay. Releases follow semantic versioning; see
 [GitHub Releases](https://github.com/Otterw1/synqra-relay/releases).
 
+## [Unreleased]
+
+### Added
+
+- **Fenced multi-device clear (protocol on by default).** Clear now writes a
+  proposal, freezes this device's data writes, waits for an ack from every
+  device known to the log, and replaces the log only when this device's
+  snapshot covers every ack's structs and delete sets. Peers repair missing history before they
+  ack and refuse with a reason while a document is unresolved. A silent device
+  blocks automatic clear; a manual clear can list it as skipped after a
+  confirmation, recorded in the new epoch entry. Epoch entries, hello/retire
+  roster entries (cap 16), pruning, rollback warning for an older log, a base
+  audit and post-epoch thaw are included. Turning **Multi-device clear
+  protocol** off pauses announcements and acknowledgements: automatic clear is
+  blocked and a manual clear runs the old local-only compact with a notice.
+- **Device roster and Forget.** Settings lists known devices with their last
+  epoch and last-seen time. Forget appends a retire entry so the device leaves
+  the roster for every device and can join again with a new hello.
+- **Unsent update journal.** Each local update is stored in
+  `<config>/plugins/synqra-relay/unsent/<hash>.json` until its record line is
+  confirmed. After a reload or a repair, saved updates are applied and queued
+  again; confirmed records are pruned and compaction clears the journal.
+- **Optional log encryption.** A passphrase in settings encrypts new log lines
+  with AES-256-GCM (`node:crypto`). Every device sharing the log must use the
+  same passphrase. Lines this device cannot decrypt are counted as locked, and
+  clear or restore is refused while locked lines exist. Older plaintext lines
+  are rewritten encrypted on the next clear; backups are key-aware. The build
+  marks `node:crypto` as external and `manifest.json` is now desktop-only.
+- **Setup check.** New **Synqra Relay: Check setup** command and settings
+  button check the Relay API and version, log file existence, transport view
+  state and whether Relay's saved settings list the log folder as shared. It
+  does not claim Relay attached; the satellite button stays the final check.
+- **Log size warning and benchmark.** Notices appear at about 2,000 lines or
+  1 MB, and a stronger notice at about 10,000 lines or 5 MB. `bun run bench`
+  runs the 5,000-line benchmark (`scripts/bench-log.ts`).
+- **Multi-pane drawing binding.** All open panes of the same drawing receive
+  remote updates; the active pane is the local writer. Opening, closing or
+  focusing a pane no longer drops the others.
+- **Two in-memory client simulation tests** for fenced clear, refusals,
+  override, frozen-peer repair, base audit, roster cap, reordered and dropped
+  log lines, encrypted lines and journal restore.
+- Diagnostics now include runtime versions, log size and size level, per-log
+  document list, encryption state and locked line count, and a protocol section
+  (epoch, roster, acks, clearing state, ignored entries, rollback flag).
+- README now documents sharing a folder in Relay, desktop-only use, fenced
+  clear, encryption, journal, setup check, multi-pane binding and the
+  development benchmark. The two-device checklist has optional T10 and T11
+  fenced-clear checks. A recorded demo GIF is still pending a live two-device
+  run.
+
+### Fixed
+
+- A manual clear of a log older than this device remembers now proposes at the
+  text's current epoch and jumps the new epoch above the remembered one, so
+  peers can acknowledge it instead of refusing it as stale.
+- A peer that refuses a proposal with `w` no longer freezes its data writes;
+  only a successful ack starts the freeze.
+- Restore now refuses an encrypted backup when the passphrase is missing or
+  wrong, instead of silently dropping its lines and reporting it as already
+  present.
+- Setting or changing the passphrase re-parses a loaded log, so the view
+  decrypts without a reload.
+- A corrupt record no longer confirms its journal entry before the Yjs bytes
+  are applied; the only local copy is kept.
+- A fenced clear checks for locked encrypted lines before it proposes, so peers
+  are not frozen for a clear that cannot run.
+- The pre-proposal quiet wait is bounded by the settle window instead of the
+  full lease plus grace period.
+- Control-entry validation now accepts the full 32-bit range of Yjs client ids
+  in ack and epoch summaries, so real Yjs documents are not rejected as
+  malformed protocol entries.
+- The log size notice now also runs when the protocol is paused or enabled
+  later; it no longer depends on the protocol tick.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

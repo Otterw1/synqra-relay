@@ -1,15 +1,18 @@
 # Multi-device compaction protocol
 
-**Status: phase 1 implemented; the clear protocol is design only.** This
-document specifies how a clear should behave once more than one device can
-hold unsent history. The plugin now carries per-document summaries with delete
-sets and struct ranges, the unsent-set check and the repair pass (§4.3, §7.2),
-so a tombstone, a pending struct, a lost earlier update or a local edit whose
-line was lost is published again instead of resurrecting an element. Epochs, acknowledgements, the freeze and the
-fenced clear (§4.4–§12) are not implemented: clears still use a local backup
-and no peer knowledge, as the README's **Limits and risks** section says.
-Nothing here has been run against Obsidian or Relay; the phase 1 tests run
-against Yjs and the fake sink in `tests/compaction-protocol.test.ts`.
+**Status: phases 1–4 implemented; the live two-device gate (phase 5) is not
+run yet.** This document specifies how a clear behaves when more than one
+device can hold unsent history. The plugin carries per-document summaries with
+delete sets and struct ranges, the unsent-set check and the repair pass (§4.3,
+§7.2), the reserved control document, epochs, the device roster, proposals,
+acknowledgements, the freeze, coverage, the base audit and the fenced clear
+(§4.4–§12). The protocol is on by default; auto-clear stays off by default.
+
+Nothing here has been run in Obsidian or against Relay yet. Tests run against
+Yjs, the fake sink and two in-memory clients in `tests/fenced-clear.test.ts`
+and `tests/two-client-simulation.test.ts`. Encryption, the unsent journal, the
+setup check, multi-pane binding and the benchmark live beside the protocol;
+see the README. The live checklist is [docs/two-device-test.md](two-device-test.md).
 
 The protocol is called *fenced compaction*: a clear is allowed only when every
 device known to the log has said, in the log itself, what it holds; anything a
@@ -829,11 +832,11 @@ holder is live.
   maximum, so re-appending old control state is harmless.
 - The restore chooser's "skipped" count is unaffected, because control records
   are ordinary records. This is a direct benefit of §3 over a line grammar.
-- After a full parse, a device compares its documents with the current epoch's
-  `c`. Being behind it means the text did not deliver state the epoch promised:
-  warn, re-read the file once, and if the gap remains, point at the clearing
-  device's backup. This is the only reader-side check that can notice a
-  truncated delivery.
+- The base audit runs inside a fenced clear, not on every load. Before
+  replacing the log, the clearing device checks that its snapshot covers the
+  current epoch's `c`; a device that is behind the promised state refuses the
+  clear and points at the backup. A truncated delivery is therefore caught
+  before the next clear, not on every parse.
 - Diagnostics gain five lines, which are the protocol's observability:
 
   ```
@@ -858,29 +861,30 @@ holder is live.
 
 - **`src/relay/RelayLogCodec.ts`** — add `CONTROL_DOC_ID` and `isControlDoc()`.
   No grammar change.
-- **`src/relay/LogCompaction.ts`** — phase 1 only exports
-  `EMPTY_UPDATE_BYTES`, so the repair pass can tell a delta with nothing to
-  publish from one that still carries a delete set. Otherwise unchanged:
-  `documents()` already includes every doc, and the epoch entry is appended to
-  the control doc before the snapshot is built, so the snapshot encodes it
-  without a new argument.
-- **`src/relay/CompactionProtocol.ts`** (new) — phase 1 implements `S(d)`,
-  `T(d)` with struct ranges, range arithmetic, the unsent set and the repair
-  delta. Later phases add
-  coverage, the base audit, the roster fold, the epoch, the freeze flag (the
-  transport asks `isFrozen()` from its flush, drain and retry paths), and the
-  proposal/ack state machine. Keeping it out of `RelayTransport.ts` matters:
-  that class is already over 1,200 lines and owns batching, replay and retries.
-- **`src/relay/RelayTransport.ts`** — phase 1 adds `documentStates()`,
-  `repair()`, the per-record decode cache that answers "what does this text
-  record carry" (struct extents and delete set), and the deferred repair
-  checks. The cache holds one `decodeUpdate` per unique
-  payload. `recordCompaction()` rebuilds `T` from the snapshot records, or the
-  first post-clear `U` is spuriously non-empty. Later phases add
-  `appendControl()` and a data-only `busy` predicate.
-- **`src/relay/CompactionBackup.ts`** — no change: control records are records.
-  The backup's record count includes them; the chooser already reports records,
-  not drawings.
+- **`src/relay/LogCompaction.ts`** — `documents()` already includes every doc,
+  and the epoch entry is appended to the control doc before the snapshot is
+  built, so the snapshot encodes it without a new argument. It takes an
+  optional encryption key for snapshot lines.
+- **`src/relay/CompactionProtocol.ts`** — `S(d)`, `T(d)` with struct ranges,
+  range arithmetic, the unsent set and the repair delta. The later phases are
+  split into `src/relay/ProtocolControl.ts` (entry validation, roster and
+  epoch fold, coverage, base audit, prune, device status),
+  `src/relay/FencedClear.ts` (wait, propose, collect, audit, replacement,
+  epoch entry) and `src/relay/FencedPeer.ts` (acknowledge proposals after
+  repair). Keeping them out of `RelayTransport.ts` matters: that class is
+  already over 1,200 lines and owns batching, replay and retries.
+- **`src/relay/RelayTransport.ts`** — `documentStates()`, `repair()`, the
+  per-record decode cache (struct extents and delete set) and the deferred
+  repair checks. The cache holds one `decodeUpdate` per unique payload.
+  `recordCompaction()` rebuilds `T` from the snapshot records so the first
+  post-clear `U` is not spuriously non-empty. The transport also has the
+  freeze (`setFrozen`, `hasDataInFlightForFence`), `appendControl()`, protocol
+  callbacks, encrypted encode/parse (`setLogKey`) and journal callbacks
+  (`onLocalQueued`, `onRecordConfirmed`, `onCompacted`).
+- **`src/relay/CompactionBackup.ts`** — control records are ordinary records,
+  so the backup's record count includes them; the chooser reports records, not
+  drawings. `mergeLogText` takes the optional log key so encrypted backups are
+  read with the same passphrase.
 - **`src/main.ts`** — orchestration: open → hello → repair → ack; the clear
   command's wait, base audit and refusal notices; the rollback state; the
   settings panel's device list.
@@ -1020,18 +1024,20 @@ All durations are local and never compared across devices.
 ## 16. Rollout
 
 1. **Summaries and repair — implemented.** `CONTROL_DOC_ID`, `S(d)`/`T(d)`
-   with delete sets, the repair pass. No epochs yet. This fixes the three
-   existing losses in §7.2 for a device that still holds the state, including
-   the tombstone that used to resurrect an element, and is independently
-   testable. It does not make a clear safe: a clear elsewhere can still replace
-   the log before the holder repairs it; that is what phase 3 adds.
-2. **Epoch and roster.** Hello, epoch entries, persisted memory, rollback
-   warning, diagnostics.
-3. **Fenced clear.** Proposal, ack, freeze, coverage, base audit, refusal UI,
-   `o`.
-4. **Settings.** Device list, forget, lease, protocol pause.
-5. **Default on**, after the two-device checklist passes with both devices on
-   the new build. Auto-clear stays off by default regardless.
+   with delete sets and the repair pass, in `CompactionProtocol.ts` and
+   `RelayTransport.ts`.
+2. **Epoch and roster — implemented.** Hello, epoch entries, persisted memory,
+   rollback warning, pruning, diagnostics and the device list.
+3. **Fenced clear — implemented.** Proposal, ack, freeze, coverage, base
+   audit, refusal notices, manual override recorded in `o`, stale-epoch
+   warning and post-epoch thaw with repair.
+4. **Settings — implemented.** Device list with forget, protocol pause, lease
+   and grace values, plus encryption passphrase and setup check.
+5. **Default on — done in Unreleased; live two-device gate not run yet.** The
+   protocol is on by default, but before calling it live-verified, run
+   [docs/two-device-test.md](two-device-test.md) with both devices on the new
+   build, including optional T10 and T11. Auto-clear stays off by default
+   regardless.
 
 A paused protocol is not a silent fallback: the clear command says that other
 devices cannot be checked, and the diagnostics say `Clearing: paused`. Auto

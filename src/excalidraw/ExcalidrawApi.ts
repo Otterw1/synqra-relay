@@ -45,16 +45,17 @@ export function isExcalidrawPath(path: string): boolean {
 }
 
 /**
- * Find the Excalidraw view for `path`, preferring the active leaf when the
- * drawing is open in more than one pane. Only one view per file is driven;
- * that keeps the element writer single and avoids competing updateScene calls.
+ * Find every open Excalidraw view for `path`, with the active leaf first.
+ * Several panes can show the same drawing; all of them must receive remote
+ * scenes, while local changes still come from one primary pane.
  */
-export function findExcalidrawView(
+export function findExcalidrawViews(
   app: App,
   path: string,
-): FoundExcalidrawView | null {
+): FoundExcalidrawView[] {
   const activeLeaf = app.workspace.activeLeaf;
-  let fallback: FoundExcalidrawView | null = null;
+  const active: FoundExcalidrawView[] = [];
+  const others: FoundExcalidrawView[] = [];
 
   app.workspace.iterateAllLeaves((leaf) => {
     const view = leaf.view as unknown as ExcalidrawViewLike;
@@ -65,13 +66,25 @@ export function findExcalidrawView(
 
     const found: FoundExcalidrawView = { view, api, path };
     if (leaf === activeLeaf) {
-      fallback = found;
-      return;
+      active.push(found);
+    } else {
+      others.push(found);
     }
-    if (!fallback) fallback = found;
   });
 
-  return fallback;
+  return [...active, ...others];
+}
+
+/**
+ * Find the primary Excalidraw view for `path`, preferring the active leaf when
+ * the drawing is open in more than one pane. Kept for callers that only need
+ * one view; the binding uses `findExcalidrawViews` to drive every pane.
+ */
+export function findExcalidrawView(
+  app: App,
+  path: string,
+): FoundExcalidrawView | null {
+  return findExcalidrawViews(app, path)[0] ?? null;
 }
 
 /**

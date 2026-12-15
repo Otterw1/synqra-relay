@@ -34,6 +34,7 @@ export const EMPTY_UPDATE_BYTES = 2;
  */
 export function buildCompactedLog(
   docs: readonly CompactableDoc[],
+  key?: Uint8Array | null,
 ): CompactedLog {
   const lines = [LOG_HEADER];
   const records: LogRecord[] = [];
@@ -41,7 +42,7 @@ export function buildCompactedLog(
   for (const { docId, doc } of docs) {
     const update = Y.encodeStateAsUpdate(doc);
     if (update.length <= EMPTY_UPDATE_BYTES) continue;
-    lines.push(encodeLine(docId, update));
+    lines.push(encodeLine(docId, update, key));
     records.push({ docId, update, key: encodeUpdate(update) });
   }
 
